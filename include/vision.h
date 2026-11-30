@@ -20,6 +20,7 @@ typedef struct {
 	uint16_t max_missed;					// how many frames to wait before deleting a lost track
 	uint16_t deviation_squared_threshold;
 	uint8_t prediction_steps;				// number of future frames to predict trajectory curve (e.g. 3-5)
+	float confidence_hardness;				// >= 0.0: 0 disables confidence gating/lock, 1.0 default, >1.0 stricter lock
 } track_conf_t;
 
 typedef struct {
@@ -42,6 +43,7 @@ typedef struct {
 #define TRACK_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT			1.8f
 #define TRACK_MAX_MISSED_DEFAULT							5
 #define TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT			8
+#define TRACK_CONFIDENCE_HARDNESS_DEFAULT					1.0f
 
 /**
  * @brief Keypoints search algorithm, took from habr and modified types

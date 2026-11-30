@@ -27,6 +27,64 @@
 
 
 typedef struct {
+	float hardness;
+	float evidence_min;
+	float alpha_up;
+	float decay_locked_static;
+	float decay_other_static;
+	float decay_missed_mature;
+	float decay_ghost;
+	float innov_weight;
+	float acquire_threshold;
+	float lock_keep_threshold;
+	float spatial_weight;
+	float challenger_margin;
+	float challenger_min_conf;
+	uint16_t acquire_min_age;
+	uint16_t acquire_min_consistent;
+	uint16_t challenger_min_consistent;
+} confidence_params_t;
+
+
+static confidence_params_t build_confidence_params(float raw_hardness) {
+	float h = (raw_hardness > 0.0f) ? raw_hardness : 0.0f;
+	confidence_params_t cp = {0};
+	cp.hardness = h;
+	cp.decay_other_static = CONF_DECAY_OTHER_STATIC;
+
+	if (h <= 0.0f) {
+		cp.alpha_up = 0.45f;
+		cp.decay_locked_static = CONF_DECAY_OTHER_STATIC;
+		cp.decay_missed_mature = 0.50f;
+		cp.decay_ghost = 0.0f;
+		cp.acquire_min_age = 2;
+		return cp;
+	}
+
+	float scale = 0.5f + 0.5f * h; // equals 1.0 at default hardness = 1.0
+	float alpha = CONF_ALPHA_UP / (0.75f + 0.25f * h);
+	if (alpha < 0.08f) alpha = 0.08f;
+	else if (alpha > 0.45f) alpha = 0.45f;
+
+	cp.evidence_min = fminf(0.45f, CONF_EVIDENCE_MIN * (0.6f + 0.4f * h));
+	cp.alpha_up = alpha;
+	cp.decay_locked_static = powf(CONF_DECAY_LOCKED_STATIC, 1.0f / scale);
+	cp.decay_missed_mature = powf(CONF_DECAY_MISSED, 1.0f / scale);
+	cp.decay_ghost = powf(CONF_DECAY_GHOST, 1.0f / scale);
+	cp.innov_weight = 2.0f * h;
+	cp.acquire_threshold = fminf(0.65f, CONF_ACQUIRE_THRESHOLD * scale);
+	cp.lock_keep_threshold = fmaxf(0.08f, CONF_LOCK_KEEP_THRESHOLD / scale);
+	cp.spatial_weight = 2.8f * h;
+	cp.challenger_margin = fminf(0.45f, 0.25f * h);
+	cp.challenger_min_conf = fminf(0.85f, 0.55f * sqrtf(h));
+	cp.acquire_min_age = (uint16_t)(2 + (int)lroundf(fminf(4.0f, h)));
+	cp.acquire_min_consistent = (uint16_t)lroundf(fminf(8.0f, 2.0f * h));
+	cp.challenger_min_consistent = (uint16_t)lroundf(fminf(15.0f, 5.0f * h));
+	return cp;
+}
+
+
+typedef struct {
 	size_t track_idx;
 	size_t center_idx;
 	float dist_sq;
@@ -244,6 +302,7 @@ static void match_new_centers(
 	const vector_t *new_centers,
 	const size_t initial_tracks_count,
 	const vision_conf_t *vconf,
+	const confidence_params_t *cp,
 	const uint8_t prediction_steps,
 	bool *track_updated
 ) {
@@ -311,23 +370,25 @@ static void match_new_centers(
 		}
 
 		// --- STAGE 1: Cascade priority matching (locked target first, then high-confidence tracks) ---
-		if (locked_idx != -1 && tracks[locked_idx].confidence >= CONF_LOCK_KEEP_THRESHOLD) {
-			match_priority_track(
-				&tracks[locked_idx], centers, centers_count, center_used,
-				pred_x[locked_idx], pred_y[locked_idx], gate_sq[locked_idx],
-				max_distance, frame_size, prediction_steps, &track_updated[locked_idx]
-			);
-		}
-
-		for (size_t j = 0; j < initial_tracks_count; j++) {
-			if (track_updated[j])
-				continue;
-			if (tracks[j].confidence >= CONF_PRIORITY_MATCH) {
+		if (cp->hardness > 0.0f) {
+			if (locked_idx != -1 && tracks[locked_idx].confidence >= cp->lock_keep_threshold) {
 				match_priority_track(
-					&tracks[j], centers, centers_count, center_used,
-					pred_x[j], pred_y[j], gate_sq[j],
-					max_distance, frame_size, prediction_steps, &track_updated[j]
+					&tracks[locked_idx], centers, centers_count, center_used,
+					pred_x[locked_idx], pred_y[locked_idx], gate_sq[locked_idx],
+					max_distance, frame_size, prediction_steps, &track_updated[locked_idx]
 				);
+			}
+
+			for (size_t j = 0; j < initial_tracks_count; j++) {
+				if (track_updated[j])
+					continue;
+				if (tracks[j].confidence >= CONF_PRIORITY_MATCH) {
+					match_priority_track(
+						&tracks[j], centers, centers_count, center_used,
+						pred_x[j], pred_y[j], gate_sq[j],
+						max_distance, frame_size, prediction_steps, &track_updated[j]
+					);
+				}
 			}
 		}
 
@@ -402,7 +463,8 @@ static void match_new_centers(
 	}
 
 	// --- STAGE 3: Spawn new tracks for unmatched centers ---
-	bool ghost_active = tracker->has_locked_target &&
+	bool ghost_active = (cp->hardness > 0.0f) &&
+	                    tracker->has_locked_target &&
 	                    tracker->ghost_missed_frames > 0 &&
 	                    tracker->target_confidence >= 0.25f;
 	float ghost_gate_sq = (base_gate * 2.2f) * (base_gate * 2.2f);
@@ -468,6 +530,7 @@ static void handle_missing_tracks(
 	const size_t initial_tracks_count,
 	const bool *track_updated,
 	const vision_conf_t *vconf,
+	const confidence_params_t *cp,
 	const uint8_t prediction_steps
 ) {
 	const uint16_t max_missed = vconf->track_conf.max_missed;
@@ -480,7 +543,9 @@ static void handle_missing_tracks(
 		track_t *trk = (track_t *)vector_get(tracker->active_tracks, (size_t)j);
 		trk->missed_frames++;
 
-		bool is_locked = tracker->has_locked_target && (trk->id == tracker->locked_track_id);
+		bool is_locked = (cp->hardness > 0.0f) &&
+		                 tracker->has_locked_target &&
+		                 (trk->id == tracker->locked_track_id);
 		bool out_of_frame = is_out_of_frame(&trk->kf, frame_size);
 
 		// Prune single-frame noise early; keep mature/locked tracks up to max_missed
@@ -490,7 +555,7 @@ static void handle_missing_tracks(
 
 		if (should_delete) {
 			if (is_locked) {
-				if (!out_of_frame && trk->confidence >= CONF_LOCK_KEEP_THRESHOLD) {
+				if (!out_of_frame && trk->confidence >= cp->lock_keep_threshold) {
 					// Preserve inertial ghost state briefly for trajectory re-acquisition
 					tracker->ghost_kf = trk->kf;
 					tracker->ghost_ax = trk->ax;
@@ -516,7 +581,7 @@ static void handle_missing_tracks(
 			trk->ay *= 0.7f;
 			// Maturity-aware confidence decay when missed:
 			// mature drones keep strong inertia through brief occlusions, immature tracks fade faster
-			float miss_decay = (trk->age <= 3) ? 0.55f : ((trk->age <= 6) ? 0.74f : CONF_DECAY_MISSED);
+			float miss_decay = (trk->age <= 3) ? 0.55f : ((trk->age <= 6) ? 0.74f : cp->decay_missed_mature);
 			trk->confidence *= miss_decay;
 			if (trk->consistent_frames > 0)
 				trk->consistent_frames--;
@@ -586,6 +651,7 @@ static void estimate_background_velocity(
 static void update_track_confidences(
 	tracker_context_t *tracker,
 	const vision_conf_t *vconf,
+	const confidence_params_t *cp,
 	const float global_vx,
 	const float global_vy
 ) {
@@ -610,7 +676,9 @@ static void update_track_confidences(
 		if (trk->missed_frames > 0)
 			continue;
 
-		bool is_locked = tracker->has_locked_target && (trk->id == tracker->locked_track_id);
+		bool is_locked = (cp->hardness > 0.0f) &&
+		                 tracker->has_locked_target &&
+		                 (trk->id == tracker->locked_track_id);
 
 		// 1. Saturated speed evidence in [0, 1] so a single huge jump cannot dominate
 		float speed_score = dev_sq / (dev_sq + dev_thresh);
@@ -636,26 +704,26 @@ static void update_track_confidences(
 
 		// 3. Trajectory predictability (low Kalman innovation residual for mature tracks)
 		float pred_factor = 1.0f;
-		if (trk->age >= 3) {
+		if (trk->age >= 3 && cp->innov_weight > 0.0f) {
 			float innov_ratio = trk->last_innovation_sq / (gate_sq + 1e-3f);
-			pred_factor = 1.0f / (1.0f + 2.0f * innov_ratio);
+			pred_factor = 1.0f / (1.0f + cp->innov_weight * innov_ratio);
 		}
 
 		float frame_evidence = speed_score * dir_factor * pred_factor;
 
-		if (trk->age >= 2 && frame_evidence >= CONF_EVIDENCE_MIN) {
+		if (trk->age >= 2 && frame_evidence >= cp->evidence_min) {
 			if (trk->consistent_frames < 1000)
 				trk->consistent_frames++;
 			float maturity_bonus = 0.045f * (float)(trk->consistent_frames < 8 ? trk->consistent_frames : 8);
 			float target_conf = frame_evidence * 1.35f + maturity_bonus;
 			if (target_conf > 1.0f)
 				target_conf = 1.0f;
-			trk->confidence += CONF_ALPHA_UP * (target_conf - trk->confidence);
+			trk->confidence += cp->alpha_up * (target_conf - trk->confidence);
 			if (trk->confidence > 1.0f)
 				trk->confidence = 1.0f;
 		} else {
 			// Gentle confidence inertia during brief hovers/turns for locked target; faster decay for noise
-			trk->confidence *= is_locked ? CONF_DECAY_LOCKED_STATIC : CONF_DECAY_OTHER_STATIC;
+			trk->confidence *= is_locked ? cp->decay_locked_static : cp->decay_other_static;
 			if (trk->confidence < 1e-4f)
 				trk->confidence = 0.0f;
 			if (trk->consistent_frames > 0)
@@ -671,6 +739,7 @@ static void update_track_confidences(
 static void detect_anomalous_track(
 	tracker_context_t *tracker,
 	const vision_conf_t *vconf,
+	const confidence_params_t *cp,
 	pixel_coord_t *aim
 ) {
 	if (!tracker || !tracker->active_tracks || tracker->active_tracks->size == 0)
@@ -680,10 +749,57 @@ static void detect_anomalous_track(
 
 	float global_vx = 0.0f, global_vy = 0.0f;
 	estimate_background_velocity(tracker, &global_vx, &global_vy);
-	update_track_confidences(tracker, vconf, global_vx, global_vy);
+	update_track_confidences(tracker, vconf, cp, global_vx, global_vy);
 
 	const size_t n = tracker->active_tracks->size;
 	track_t *tracks = (track_t *)tracker->active_tracks->data;
+
+	// Hardness == 0: disable confidence gating and spatial lock, pick highest raw dynamic score
+	if (cp->hardness <= 0.0f) {
+		tracker->has_locked_target = false;
+		tracker->target_confidence = 0.0f;
+		tracker->ghost_missed_frames = 0;
+
+		uint64_t max_score_strict = 0;
+		int best_strict_idx = -1;
+		uint64_t max_score_fallback = 0;
+		int best_fallback_idx = -1;
+
+		for (size_t i = 0; i < n; i++) {
+			const track_t *trk = &tracks[i];
+			if (trk->missed_frames != 0)
+				continue;
+
+			uint64_t score = (uint64_t)trk->deviation_squared * trk->age;
+			if (score >= max_score_fallback && trk->deviation_squared > 0) {
+				max_score_fallback = score;
+				best_fallback_idx = (int)i;
+			}
+			if (trk->age > 2) {
+				float dot = trk->kf.kf_x.v * trk->prev_vx + trk->kf.kf_y.v * trk->prev_vy;
+				if (dot > 0.0f && score >= max_score_strict) {
+					max_score_strict = score;
+					best_strict_idx = (int)i;
+				}
+			}
+		}
+
+		int target_idx = (best_strict_idx != -1) ? best_strict_idx : best_fallback_idx;
+		if (target_idx != -1) {
+			track_t *trk = &tracks[target_idx];
+			trk->is_most_deviated = true;
+			tracker->drone_detected = true;
+			tracker->target_confidence = trk->confidence;
+			tracker->drone_predicted = trk->predicted_next;
+			tracker->drone_predicted_steps_count = trk->predicted_steps_count;
+			for (uint8_t s = 0; s < trk->predicted_steps_count && s < TRACK_PREDICTION_STEPS_MAX; s++) {
+				tracker->drone_predicted_steps[s] = trk->predicted_steps[s];
+			}
+			*aim = trk->current;
+		}
+		return;
+	}
+
 	const float max_dist = (float)(vconf->track_conf.max_distance > 0 ? vconf->track_conf.max_distance : 1);
 	const float diag = (vconf->frame_size.x > 0 && vconf->frame_size.y > 0)
 		? sqrtf((float)vconf->frame_size.x * (float)vconf->frame_size.x +
@@ -704,9 +820,9 @@ static void detect_anomalous_track(
 	// Update inertial ghost when locked track was recently deleted
 	if (tracker->has_locked_target && locked_idx == -1) {
 		tracker->ghost_missed_frames++;
-		tracker->target_confidence *= CONF_DECAY_GHOST;
+		tracker->target_confidence *= cp->decay_ghost;
 		if (tracker->ghost_missed_frames > vconf->track_conf.max_missed + 3 ||
-		    tracker->target_confidence < CONF_LOCK_KEEP_THRESHOLD ||
+		    tracker->target_confidence < cp->lock_keep_threshold ||
 		    is_out_of_frame(&tracker->ghost_kf, vconf->frame_size)) {
 			tracker->has_locked_target = false;
 			tracker->target_confidence = 0.0f;
@@ -722,7 +838,7 @@ static void detect_anomalous_track(
 		float exp_x = l_trk->kf.kf_x.x;
 		float exp_y = l_trk->kf.kf_y.x;
 
-		if (lock_conf >= CONF_LOCK_KEEP_THRESHOLD) {
+		if (lock_conf >= cp->lock_keep_threshold) {
 			target_idx = locked_idx;
 		}
 
@@ -736,7 +852,7 @@ static void detect_anomalous_track(
 				if ((int)i == locked_idx)
 					continue;
 				const track_t *cand = &tracks[i];
-				if (cand->missed_frames != 0 || cand->age < 2 || cand->confidence < CONF_ACQUIRE_THRESHOLD)
+				if (cand->missed_frames != 0 || cand->age < 2 || cand->confidence < cp->acquire_threshold)
 					continue;
 
 				float dx = cand->kf.kf_x.x - exp_x;
@@ -764,25 +880,27 @@ static void detect_anomalous_track(
 		if (target_idx == locked_idx || target_idx == -1) {
 			float barrier_conf = lock_conf / (1.0f + 0.35f * (float)l_trk->missed_frames);
 			int best_challenger_idx = -1;
-			float best_challenger_eff = (target_idx == locked_idx) ? barrier_conf : CONF_ACQUIRE_THRESHOLD;
+			float best_challenger_eff = (target_idx == locked_idx) ? barrier_conf : cp->acquire_threshold;
 
 			for (size_t i = 0; i < n; i++) {
 				if ((int)i == locked_idx)
 					continue;
 				const track_t *cand = &tracks[i];
-				if (cand->missed_frames != 0 || cand->age < 3 || cand->consistent_frames < 2)
+				if (cand->missed_frames != 0 ||
+				    cand->age < cp->acquire_min_age ||
+				    cand->consistent_frames < cp->acquire_min_consistent)
 					continue;
 
 				float dist = hypotf(cand->kf.kf_x.x - exp_x, cand->kf.kf_y.x - exp_y);
 				float norm_dist = dist / diag;
-				float spatial_penalty = 1.0f + 2.8f * barrier_conf * fminf(1.0f, norm_dist * 3.0f);
+				float spatial_penalty = 1.0f + cp->spatial_weight * barrier_conf * fminf(1.0f, norm_dist * 3.0f);
 				float eff_score = cand->confidence / spatial_penalty;
 
 				if (target_idx == locked_idx) {
 					// Challenging an active lock from elsewhere requires sustained high confidence
-					if (cand->consistent_frames >= 5 &&
-					    cand->confidence >= 0.55f &&
-					    cand->confidence > barrier_conf + 0.25f &&
+					if (cand->consistent_frames >= cp->challenger_min_consistent &&
+					    cand->confidence >= cp->challenger_min_conf &&
+					    cand->confidence > barrier_conf + cp->challenger_margin &&
 					    eff_score > best_challenger_eff) {
 						best_challenger_eff = eff_score;
 						best_challenger_idx = (int)i;
@@ -812,18 +930,18 @@ static void detect_anomalous_track(
 			float dy = cand->kf.kf_y.x - exp_y;
 			float dist_sq = dx * dx + dy * dy;
 
-			if (dist_sq <= reacquire_gate_sq && cand->confidence >= 0.16f) {
+			if (dist_sq <= reacquire_gate_sq && cand->confidence >= cp->lock_keep_threshold) {
 				float score = cand->confidence + 0.35f * tracker->target_confidence;
 				if (score > best_score) {
 					best_score = score;
 					target_idx = (int)i;
 				}
 			} else if (tracker->target_confidence < 0.35f &&
-			           cand->age >= 3 &&
-			           cand->consistent_frames >= 4 &&
-			           cand->confidence >= 0.45f) {
+			           cand->age >= cp->acquire_min_age &&
+			           cand->consistent_frames >= cp->challenger_min_consistent - (cp->challenger_min_consistent > 1 ? 1 : 0) &&
+			           cand->confidence >= cp->challenger_min_conf * 0.82f) {
 				float norm_dist = sqrtf(dist_sq) / diag;
-				float eff = cand->confidence / (1.0f + 1.5f * tracker->target_confidence * fminf(1.0f, norm_dist * 3.0f));
+				float eff = cand->confidence / (1.0f + (0.55f * cp->spatial_weight) * tracker->target_confidence * fminf(1.0f, norm_dist * 3.0f));
 				if (eff > best_score) {
 					best_score = eff;
 					target_idx = (int)i;
@@ -831,17 +949,19 @@ static void detect_anomalous_track(
 			}
 		}
 	} else {
-		// No active lock: acquire the highest-confidence sustained moving track (age >= 3)
-		float best_score = CONF_ACQUIRE_THRESHOLD;
+		// No active lock: acquire the highest-confidence sustained moving track
+		float best_score = cp->acquire_threshold;
 		for (size_t i = 0; i < n; i++) {
 			const track_t *cand = &tracks[i];
-			if (cand->missed_frames != 0 || cand->age < 3 || cand->consistent_frames < 2)
+			if (cand->missed_frames != 0 ||
+			    cand->age < cp->acquire_min_age ||
+			    cand->consistent_frames < cp->acquire_min_consistent)
 				continue;
 
 			// Tie-break gently by capped deviation so coherent moving objects acquire cleanly
 			float tie_boost = 0.02f * fminf((float)cand->deviation_squared / 25.0f, 1.0f);
 			float score = cand->confidence + tie_boost;
-			if (cand->confidence >= CONF_ACQUIRE_THRESHOLD && score > best_score) {
+			if (cand->confidence >= cp->acquire_threshold && score > best_score) {
 				best_score = score;
 				target_idx = (int)i;
 			}
@@ -882,6 +1002,8 @@ pixel_coord_t update_tracker(
 	if (!tracker || !tracker->active_tracks || !vconf)
 		return aim;
 
+	const confidence_params_t cp = build_confidence_params(vconf->track_conf.confidence_hardness);
+
 	tracker->drone_detected = false;
 	tracker->drone_predicted = (pixel_coord_t){0, 0};
 	tracker->drone_predicted_steps_count = 0;
@@ -896,7 +1018,7 @@ pixel_coord_t update_tracker(
 	}
 
 	// Extrapolate ghost state if active
-	if (tracker->has_locked_target && tracker->ghost_missed_frames > 0) {
+	if (cp.hardness > 0.0f && tracker->has_locked_target && tracker->ghost_missed_frames > 0) {
 		kalman_2d_predict(&tracker->ghost_kf, 1.0f);
 		tracker->ghost_ax *= 0.7f;
 		tracker->ghost_ay *= 0.7f;
@@ -922,9 +1044,9 @@ pixel_coord_t update_tracker(
 		prediction_steps = TRACK_PREDICTION_STEPS_MAX;
 
 	if (new_centers && new_centers->size > 0)
-		match_new_centers(tracker, new_centers, initial_tracks_count, vconf, prediction_steps, track_updated);
-	handle_missing_tracks(tracker, initial_tracks_count, track_updated, vconf, prediction_steps);
-	detect_anomalous_track(tracker, vconf, &aim);
+		match_new_centers(tracker, new_centers, initial_tracks_count, vconf, &cp, prediction_steps, track_updated);
+	handle_missing_tracks(tracker, initial_tracks_count, track_updated, vconf, &cp, prediction_steps);
+	detect_anomalous_track(tracker, vconf, &cp, &aim);
 
 	if (dbg_lvl)
 		printf(" got tracks ntid %u, conf %.2f, aim: x %d y %d, pred(1..%d): x %d y %d",

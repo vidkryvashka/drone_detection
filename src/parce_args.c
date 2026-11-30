@@ -180,7 +180,8 @@ static errno_t init_default_conf(
 		.track_conf.max_distance = 0,
 		.track_conf.max_missed = TRACK_MAX_MISSED_DEFAULT,
 		.track_conf.deviation_squared_threshold = TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT,
-		.track_conf.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT
+		.track_conf.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT,
+		.track_conf.confidence_hardness = TRACK_CONFIDENCE_HARDNESS_DEFAULT
 	};
 	conf->dbg_lvl = 0;
 	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
@@ -218,7 +219,8 @@ dbscan_enable_geometric_filtering %s\n\
 track_max_distance %d\n\
 track_max_missed %d\n\
 track_deviation_squared_threshold %d\n\
-track_prediction_steps %d",\
+track_prediction_steps %d\n\
+track_confidence_hardness %.2f",\
 		vconf->fast9_threshold,
 		vconf->dbscan_conf.max_distance,
 		vconf->dbscan_conf.min_cluster_size,
@@ -227,7 +229,8 @@ track_prediction_steps %d",\
 		vconf->track_conf.max_distance,
 		vconf->track_conf.max_missed,
 		vconf->track_conf.deviation_squared_threshold,
-		vconf->track_conf.prediction_steps
+		vconf->track_conf.prediction_steps,
+		vconf->track_conf.confidence_hardness
 	);
 }
 
@@ -315,6 +318,11 @@ static errno_t parse_toml_config(
 	cfg_get_u64(t, "track_max_missed", "track.max_missed", &vconf->track_conf.max_missed, sizeof(uint16_t));
 	cfg_get_u64(t, "track_deviation_squared_threshold", "track.deviation_squared_threshold", &vconf->track_conf.deviation_squared_threshold, sizeof(uint16_t));
 	cfg_get_u64(t, "track_prediction_steps", "track.prediction_steps", &vconf->track_conf.prediction_steps, sizeof(uint8_t));
+	cfg_get_f64(t, "track_confidence_hardness", "track.confidence_hardness", &vconf->track_conf.confidence_hardness, sizeof(float));
+	if (vconf->track_conf.confidence_hardness < 0.0f) {
+		ddlogw(TAG, "track.confidence_hardness < 0 clamped to 0.0");
+		vconf->track_conf.confidence_hardness = 0.0f;
+	}
 	d = toml_get(t, "dbscan_enable_geometric_filtering");
 	if (d.type == TOML_UNKNOWN) d = toml_seek(t, "dbscan.enable_geometric_filtering");
 	if (d.type == TOML_BOOLEAN) vconf->dbscan_conf.enable_geometric_filtering = d.u.boolean;
