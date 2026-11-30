@@ -78,11 +78,18 @@ typedef struct {
 	int16_t dy;
 	int16_t prev_dx;
 	int16_t prev_dy;
+	float prev_vx;					// Unquantized previous Kalman velocity X
+	float prev_vy;					// Unquantized previous Kalman velocity Y
+	float prev_rel_vx;				// Previous background-relative velocity X
+	float prev_rel_vy;				// Previous background-relative velocity Y
 	float ax;						// Estimated acceleration X
 	float ay;						// Estimated acceleration Y
 	kalman_2d_t kf;					// 2D Kalman filter
-	uint16_t age;			// How many frames in a row is it visible (confidence)
-	uint16_t missed_frames;	// How many frames isn't it visible (not to delete immediately)
+	float confidence;				// Kinematic target confidence [0.0 .. 1.0]
+	float last_innovation_sq;		// Squared prediction residual on last update
+	uint16_t consistent_frames;		// Consecutive frames of coherent anomalous motion
+	uint16_t age;					// How many frames in a row is it visible
+	uint16_t missed_frames;			// How many frames isn't it visible (not to delete immediately)
 	uint16_t deviation_squared;
 	bool is_most_deviated;
 } track_t;
@@ -90,7 +97,14 @@ typedef struct {
 // The tracker context that lives between process_one_image calls
 typedef struct {
 	vector_t *active_tracks;
-	uint16_t next_track_id;			// counter for issuing new IDs
+	uint32_t next_track_id;			// counter for issuing new IDs
+	uint32_t locked_track_id;		// ID of the currently locked drone target
+	bool has_locked_target;			// whether a locked target (active or coasting ghost) exists
+	float target_confidence;		// confidence [0.0 .. 1.0] of the locked target
+	kalman_2d_t ghost_kf;			// inertial state of recently lost locked target
+	float ghost_ax;
+	float ghost_ay;
+	uint16_t ghost_missed_frames;	// frames since locked track disappeared from active_tracks
 	pixel_coord_t drone_predicted;	// predicted next position of the detected drone (step 1)
 	pixel_coord_t drone_predicted_steps[TRACK_PREDICTION_STEPS_MAX]; // Multi-step predicted trajectory curve
 	uint8_t drone_predicted_steps_count;

@@ -68,8 +68,22 @@ void kalman_2d_get_predicted_trajectory(
 	uint8_t steps
 );
 
+void kalman_2d_get_predicted_trajectory_clamped(
+	const kalman_2d_t *kf,
+	float ax,
+	float ay,
+	pixel_coord_t frame_size,
+	pixel_coord_t *out_coords,
+	uint8_t steps
+);
+
 pixel_coord_t kalman_2d_get_current_pos(
 	const kalman_2d_t *kf
+);
+
+pixel_coord_t kalman_2d_get_current_pos_clamped(
+	const kalman_2d_t *kf,
+	pixel_coord_t frame_size
 );
 
 void kalman_2d_get_velocity(

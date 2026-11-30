@@ -183,7 +183,8 @@ static errno_t init_default_conf(
 		.track_conf.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT
 	};
 	conf->dbg_lvl = 0;
-	conf->nprocs = (uint16_t)sysconf(_SC_NPROCESSORS_ONLN) - 1;
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	conf->nprocs = (ncpu > 1) ? (uint16_t)(ncpu - 1) : 1;
 
 	return OK;
 }
@@ -349,7 +350,7 @@ static errno_t apply_opts(
 ) {
 	assert(conf && argc && argv);
 	int opt;
-	char shortopts[] = "c:i:o:d:h";
+	char shortopts[] = "c:j:i:o:d:h";
 	img_io_conf_t *iio_conf = conf->img_io_conf;
 	optind = 1;
 	while ((opt = getopt_long(

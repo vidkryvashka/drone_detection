@@ -9,7 +9,7 @@ TEST_IMG_PATH = assets/mavic_in_bush.jpg
 
 CFLAGS_W = -Wall -Wno-unused-variable -Wno-unused-function -Wno-pointer-arith
 CFLAGS_I = -Iinclude
-CFLAGS = $(CFLAGS_W) $(CFLAGS_I) -O2
+CFLAGS = $(CFLAGS_W) $(CFLAGS_I) -O2 -MMD -MP
 
 SIMD ?= 1
 ifeq ($(SIMD),1)
@@ -31,6 +31,7 @@ LDFLAGS  = -lm -lpthread -ldl
 
 SRCS = $(shell find $(SRC_DIR) -name "*.c")
 OBJS = $(SRCS:$(SRC_DIR)/%.c=$(OBJ_DIR)/%.o)
+DEPS = $(OBJS:.o=.d)
 OBJ_SUBDIRS = $(sort $(dir $(OBJS)))
 
 .DEFAULT_GOAL := all
@@ -69,8 +70,10 @@ test: $(TARGET)
 	./$(TARGET) $(TEST_IMG_PATH) -d 5
 
 clean:
-	rm -f $(OBJS)
+	rm -f $(OBJS) $(DEPS)
 	rm -rf $(BIN_DIR)/*
+
+-include $(DEPS)
 
 clean_output:
 	rm -rf output/*

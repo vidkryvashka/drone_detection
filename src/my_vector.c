@@ -13,7 +13,7 @@ vector_t* vector_create(
 	vector_t* vec = (vector_t *)malloc(sizeof(vector_t));
 	if (!vec) return NULL;
 
-	vec->data = calloc(capacity, sizeof_element);
+	vec->data = (capacity > 0) ? malloc(capacity * sizeof_element) : NULL;
 	if (capacity > 0 && !vec->data) {
 		free(vec);
 		return NULL;

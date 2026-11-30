@@ -41,9 +41,21 @@ static errno_t process_one_image(
 	clusters_context_t cctx = dbscan(kpts, vconf, conf->dbg_lvl);
 	calculated_aim = update_tracker(tracker_ctx, cctx.centers, vconf, conf->dbg_lvl);
 
-	// ddlogi(TAG, "dim coef %d", iio_conf->dim_coef);
-	dim_img(img, iio_conf->dim_coef);
-	locate_clusters_on_img(img, kpts, &cctx, true);
+	if (iio_conf->dim_coef == 0 && img->channel == GRAY) {
+		size_t rgb_bytes = (size_t)img->width * (size_t)img->height * RGB;
+		uint8_t *black_rgb = (uint8_t *)calloc(rgb_bytes, 1);
+		if (black_rgb) {
+			free(img->pixels);
+			img->pixels = black_rgb;
+			img->channel = RGB;
+		} else {
+			dim_img(img, 0);
+		}
+	} else {
+		dim_img(img, iio_conf->dim_coef);
+	}
+	if (kpts)
+		locate_clusters_on_img(img, kpts, &cctx, true);
 	locate_tracks_on_img(img, tracker_ctx, vconf->track_conf.deviation_squared_threshold);
 	if (image_save_jpg(iio_conf->input_filepath, iio_conf->output_dir, img, conf->dbg_lvl) != OK)
 		ddloge(TAG, "failed to save image");

@@ -187,14 +187,14 @@ vector_t *get_filepathes_from_dir(
 		}
 	closedir(dir);
 
-	if (filenames && filenames->size > 2 && filenames->data)
+	if (filenames && filenames->size > 1 && filenames->data)
 		qsort(
 			filenames->data,
 			filenames->size,
 			filenames->sizeof_element,
 			compare_string_pointers
 		);
-	else
+	else if (!filenames || !filenames->data)
 		ddloge(TAG, "didn't qsort filenames");
 
 	return filenames;
@@ -342,7 +342,7 @@ pixel_coord_t get_label_drone_coord(
 		return coord;
 	}
 
-	char json_filepath[STR_MAX_LEN];
+	char json_filepath[STR_MAX_LEN + 32];
 	snprintf(json_filepath, sizeof(json_filepath), "%s/labels/%d.json", iio_conf->input_img_dir, frame_num);
 
 	FILE *file = fopen(json_filepath, "r");
@@ -375,13 +375,39 @@ pixel_coord_t get_label_drone_coord(
 		if (sscanf(w_ptr, "\"width\" : %f", &w_val) != 1) sscanf(w_ptr, "\"width\":%f", &w_val);
 		if (sscanf(h_ptr, "\"height\" : %f", &h_val) != 1) sscanf(h_ptr, "\"height\":%f", &h_val);
 
+		float cx = x_val + (w_val * 0.5f);
+		float cy = y_val + (h_val * 0.5f);
 		coord = (pixel_coord_t){
-			.x = (int16_t)(x_val + (w_val / 2.0f)),
-			.y = (int16_t)(y_val + (h_val / 2.0f))
+			.x = (cx > 0.0f) ? (uint16_t)cx : 0,
+			.y = (cy > 0.0f) ? (uint16_t)cy : 0
 		};
 	}
 
 	return coord;
+}
+
+
+static inline void set_pixel_fast(
+	uint8_t *pixels,
+	const size_t base_idx,
+	const enum CHANNELS channel,
+	const uint8_t r,
+	const uint8_t g,
+	const uint8_t b,
+	const uint8_t a
+) {
+	if (channel == RGB) {
+		pixels[base_idx + 0] = r;
+		pixels[base_idx + 1] = g;
+		pixels[base_idx + 2] = b;
+	} else if (channel == GRAY) {
+		pixels[base_idx] = a;
+	} else if (channel == RGBA) {
+		pixels[base_idx + 0] = r;
+		pixels[base_idx + 1] = g;
+		pixels[base_idx + 2] = b;
+		pixels[base_idx + 3] = a;
+	}
 }
 
 
@@ -393,27 +419,45 @@ errno_t locate_single_point_on_img(
 ) {
 	assert(img && img->pixels);
 
-	int16_t cx = (int16_t)pixel_coord.x;
-	int16_t cy = (int16_t)pixel_coord.y;
-	uint16_t r_squared = radius_px * radius_px;
+	const uint8_t r = COLOR_R_DECODE(color);
+	const uint8_t g = COLOR_G_DECODE(color);
+	const uint8_t b = COLOR_B_DECODE(color);
+	const uint8_t a = COLOR_A_DECODE(color);
+	const enum CHANNELS ch = img->channel;
+	const int32_t width = (int32_t)img->width;
+	const int32_t height = (int32_t)img->height;
+	const int32_t cx = (int32_t)pixel_coord.x;
+	const int32_t cy = (int32_t)pixel_coord.y;
 
-	for (int16_t dy = -radius_px; dy <= radius_px; dy++) {
-		for (int16_t dx = -radius_px; dx <= radius_px; dx++) {
-			if (dx * dx + dy * dy < r_squared) {
-				int16_t px = cx + dx;
-				int16_t py = cy + dy;
-				if (px >= 0 && px < (int16_t)img->width && py >= 0 && py < (int16_t)img->height) {
-					size_t base_idx = ((size_t)py * img->width + px) * img->channel;
-					if (img->channel == GRAY)
-						img->pixels[base_idx] = COLOR_A_DECODE(color);
-					else if (img->channel == RGB || img->channel == RGBA) {
-						img->pixels[base_idx + 0] = COLOR_R_DECODE(color);
-						img->pixels[base_idx + 1] = COLOR_G_DECODE(color);
-						img->pixels[base_idx + 2] = COLOR_B_DECODE(color);
-						if (img->channel == RGBA)
-							img->pixels[base_idx + 3] = COLOR_A_DECODE(color);
-					}
-				}
+	// Fast path for single-pixel markers (radius_px <= 1: dx^2 + dy^2 < 1 holds only at (0, 0))
+	if (radius_px <= 1) {
+		if (radius_px == 1 && cx >= 0 && cx < width && cy >= 0 && cy < height) {
+			size_t base_idx = ((size_t)cy * (size_t)width + (size_t)cx) * (size_t)ch;
+			set_pixel_fast(img->pixels, base_idx, ch, r, g, b, a);
+		}
+		return OK;
+	}
+
+	const int32_t rad = (int32_t)radius_px;
+	const int32_t r_squared = rad * rad;
+	int32_t y_min = cy - rad;
+	int32_t y_max = cy + rad;
+	int32_t x_min = cx - rad;
+	int32_t x_max = cx + rad;
+	if (y_min < 0) y_min = 0;
+	if (y_max >= height) y_max = height - 1;
+	if (x_min < 0) x_min = 0;
+	if (x_max >= width) x_max = width - 1;
+
+	for (int32_t py = y_min; py <= y_max; py++) {
+		int32_t dy = py - cy;
+		int32_t dy2 = dy * dy;
+		size_t row_base = (size_t)py * (size_t)width;
+		for (int32_t px = x_min; px <= x_max; px++) {
+			int32_t dx = px - cx;
+			if (dx * dx + dy2 < r_squared) {
+				size_t base_idx = (row_base + (size_t)px) * (size_t)ch;
+				set_pixel_fast(img->pixels, base_idx, ch, r, g, b, a);
 			}
 		}
 	}
@@ -427,21 +471,19 @@ errno_t locate_keypoints_on_img(
 	const uint32_t color
 ) {
 	assert(img && img->pixels && keypoints);
+	const uint8_t r = COLOR_R_DECODE(color);
+	const uint8_t g = COLOR_G_DECODE(color);
+	const uint8_t b = COLOR_B_DECODE(color);
+	const uint8_t a = COLOR_A_DECODE(color);
+	const enum CHANNELS ch = img->channel;
+	const pixel_coord_t *pts = (const pixel_coord_t *)keypoints->data;
+
 	for (size_t i = 0; i < keypoints->size; i++) {
-		pixel_coord_t* p = vector_get(keypoints, i);
-		if (!p)
-			continue;
-		if (p->x < img->width && p->y < img->height) {
-			size_t base_idx = ((size_t)p->y * img->width + p->x) * img->channel;
-			if (img->channel == GRAY)
-				img->pixels[base_idx] = COLOR_A_DECODE(color);
-			else if (img->channel == RGB || img->channel == RGBA) {
-				img->pixels[base_idx + 0] = COLOR_R_DECODE(color);
-				img->pixels[base_idx + 1] = COLOR_G_DECODE(color);
-				img->pixels[base_idx + 2] = COLOR_B_DECODE(color);
-				if (img->channel == RGBA)
-					img->pixels[base_idx + 3] = COLOR_A_DECODE(color);
-			}
+		uint16_t px = pts[i].x;
+		uint16_t py = pts[i].y;
+		if (px < img->width && py < img->height) {
+			size_t base_idx = ((size_t)py * img->width + px) * ch;
+			set_pixel_fast(img->pixels, base_idx, ch, r, g, b, a);
 		}
 	}
 	return OK;
@@ -540,22 +582,34 @@ errno_t locate_clusters_on_img(
 	}
 
 	clusters_context_t *cctx = (clusters_context_t*)cctx_vp;
-	for (size_t i = 0; i < keypoints->size; i++) {
-		pixel_coord_t *point = (pixel_coord_t*)vector_get(keypoints, i);
-		if (!point) continue;
+	const pixel_coord_t *pts = (const pixel_coord_t *)keypoints->data;
+	const uint16_t width = img->width;
+	const uint16_t height = img->height;
+	const enum CHANNELS ch = img->channel;
 
-		uint16_t cluster_id = cctx->ids[i];
-		uint32_t color = generate_cluster_color(cluster_id);
+	if (cctx->ids) {
+		for (size_t i = 0; i < keypoints->size; i++) {
+			uint16_t px = pts[i].x;
+			uint16_t py = pts[i].y;
+			if (px >= width || py >= height)
+				continue;
 
-		locate_single_point_on_img(img, *point, color, 1);
+			uint32_t color = generate_cluster_color(cctx->ids[i]);
+			size_t base_idx = ((size_t)py * width + px) * ch;
+			set_pixel_fast(
+				img->pixels, base_idx, ch,
+				COLOR_R_DECODE(color), COLOR_G_DECODE(color),
+				COLOR_B_DECODE(color), COLOR_A_DECODE(color)
+			);
+		}
 	}
 
-	if (enable_locate_clusters && cctx->centers)
+	if (enable_locate_clusters && cctx->centers) {
+		const pixel_coord_t *centers = (const pixel_coord_t *)cctx->centers->data;
 		for (size_t i = 0; i < cctx->centers->size; i++) {
-			pixel_coord_t *center = (pixel_coord_t *)vector_get(cctx->centers, i);
-			if (center)
-				locate_single_point_on_img(img, *center, dim_blue, 3);
+			locate_single_point_on_img(img, centers[i], dim_blue, 3);
 		}
+	}
 
 	return OK;
 }
@@ -569,37 +623,35 @@ static errno_t draw_line_on_img(
 ) {
 	assert(img && img->pixels);
 
-	// Brezenham algorithm for a 1-pixel line
-	int16_t x0 = (int16_t)start.x;
-	int16_t y0 = (int16_t)start.y;
-	int16_t x1 = (int16_t)end.x;
-	int16_t y1 = (int16_t)end.y;
+	// Bresenham algorithm for a 1-pixel line
+	int32_t x0 = (int32_t)start.x;
+	int32_t y0 = (int32_t)start.y;
+	const int32_t x1 = (int32_t)end.x;
+	const int32_t y1 = (int32_t)end.y;
 
-	int16_t dx = abs(x1 - x0);
-	int16_t dy = abs(y1 - y0);
-	int16_t sx = (x0 < x1) ? 1 : -1;
-	int16_t sy = (y0 < y1) ? 1 : -1;
-	int16_t err = dx - dy;
+	const int32_t dx = abs(x1 - x0);
+	const int32_t dy = abs(y1 - y0);
+	const int32_t sx = (x0 < x1) ? 1 : -1;
+	const int32_t sy = (y0 < y1) ? 1 : -1;
+	int32_t err = dx - dy;
+
+	const int32_t width = (int32_t)img->width;
+	const int32_t height = (int32_t)img->height;
+	const enum CHANNELS ch = img->channel;
+	const uint8_t r = COLOR_R_DECODE(color);
+	const uint8_t g = COLOR_G_DECODE(color);
+	const uint8_t b = COLOR_B_DECODE(color);
+	const uint8_t a = COLOR_A_DECODE(color);
 
 	while (true) {
-		if (x0 >= 0 && x0 < (int16_t)img->width && y0 >= 0 && y0 < (int16_t)img->height) {
-			size_t base_idx = ((size_t)y0 * img->width + x0) * img->channel;
-			
-			if (img->channel == GRAY) {
-				img->pixels[base_idx] = COLOR_A_DECODE(color);
-			} else if (img->channel == RGB || img->channel == RGBA) {
-				img->pixels[base_idx + 0] = COLOR_R_DECODE(color);
-				img->pixels[base_idx + 1] = COLOR_G_DECODE(color);
-				img->pixels[base_idx + 2] = COLOR_B_DECODE(color);
-				if (img->channel == RGBA) {
-					img->pixels[base_idx + 3] = COLOR_A_DECODE(color);
-				}
-			}
+		if (x0 >= 0 && x0 < width && y0 >= 0 && y0 < height) {
+			size_t base_idx = ((size_t)y0 * (size_t)width + (size_t)x0) * (size_t)ch;
+			set_pixel_fast(img->pixels, base_idx, ch, r, g, b, a);
 		}
 
 		if (x0 == x1 && y0 == y1) break;
 
-		int16_t e2 = 2 * err;
+		int32_t e2 = 2 * err;
 		if (e2 > -dy) {
 			err -= dy;
 			x0 += sx;
@@ -626,11 +678,12 @@ errno_t locate_tracks_on_img(
 	if (!tracker_ctx->active_tracks)
 		return EINVAL;
 
-	for (size_t i = 0; i < tracker_ctx->active_tracks->size; i++) {
-		track_t *trk = (track_t *)vector_get(tracker_ctx->active_tracks, i);
-		if (!trk)
-			continue;
-		if (trk->age > 1 && trk->missed_frames == 0) {
+	const track_t *tracks = (const track_t *)tracker_ctx->active_tracks->data;
+	const size_t n_tracks = tracker_ctx->active_tracks->size;
+
+	for (size_t i = 0; i < n_tracks; i++) {
+		const track_t *trk = &tracks[i];
+		if (trk->age > 1 && (trk->missed_frames == 0 || trk->is_most_deviated)) {
 			if (trk->is_most_deviated) {
 				// Historical path segment (previous -> current)
 				draw_line_on_img(img, trk->previous, trk->current, red);

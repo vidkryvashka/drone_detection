@@ -1,4 +1,3 @@
-// #include <cstddef.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -11,114 +10,154 @@
 
 #define TAG "dbscan "
 
+#define DBSCAN_STACK_PTS_CAP   2048
+#define DBSCAN_STACK_CELLS_CAP 4096
+#define DBSCAN_MAX_GRID_CELLS  65536
+#define DBSCAN_GRID_MIN_PTS    32
 
-static errno_t get_neighbors(
-	const vector_t *keypoints,
+
+typedef struct {
+	uint32_t min_x;
+	uint32_t min_y;
+	uint32_t cell_size;
+	uint32_t grid_w;
+	uint32_t grid_h;
+	uint32_t num_cells;
+	uint32_t *cell_offsets;
+	uint32_t *sorted_indices;
+	bool enabled;
+} dbscan_grid_t;
+
+
+static size_t get_neighbors_linear(
+	const pixel_coord_t *pts,
+	const size_t n,
 	const size_t index,
-	const uint16_t max_distance,
-	vector_t *neighbors
+	const int32_t max_dist_sq,
+	uint32_t *neighbors
 ) {
-	pixel_coord_t *point = (pixel_coord_t*)vector_get(keypoints, index);
-	if (!point) {
-		ddloge(TAG, "couldn't vector_get");
-		return UNLUCKY;
-	}
+	const int32_t px = (int32_t)pts[index].x;
+	const int32_t py = (int32_t)pts[index].y;
+	size_t count = 0;
 
-	neighbors->size = 0;
-	vector_reserve(neighbors, keypoints->size);
-	int32_t max_dist_sq = (int32_t)max_distance * max_distance;
-	for (size_t i = 0; i < keypoints->size; i++) {
+	for (size_t i = 0; i < n; i++) {
 		if (i == index)
 			continue;
-		pixel_coord_t *other = (pixel_coord_t *)vector_get(keypoints, i);
-		int32_t dx = point->x - other->x;
-		int32_t dy = point->y - other->y;
-		if ((dx * dx + dy * dy) <= max_dist_sq)
-			if (vector_push_back(neighbors, &i) != OK) {
-				ddloge(TAG, "failed to vector_push_back neighbor");
-				return EIO;
-			}
+		int32_t dx = px - (int32_t)pts[i].x;
+		int32_t dy = py - (int32_t)pts[i].y;
+		if (dx * dx + dy * dy <= max_dist_sq)
+			neighbors[count++] = (uint32_t)i;
 	}
-	return OK;
+	return count;
 }
 
-/**
- * @brief ai once thought it returns 1 on success, instead of OK
- */
-static errno_t expand_cluster(
+
+static size_t get_neighbors_grid(
+	const pixel_coord_t *pts,
 	const size_t index,
-	const uint16_t max_distance,
-	const uint8_t min_cluster_size,
-	const vector_t *keypoints,
-	clusters_context_t *cctx
+	const int32_t max_dist_sq,
+	const dbscan_grid_t *grid,
+	uint32_t *neighbors
 ) {
-	// Creating a widthwise traversal (BFS) queue
-	vector_t *seeds = vector_create(keypoints->size, sizeof(size_t));
-	if (!seeds) {
-		ddloge(TAG, "couldn't vector_create seeds");
-		return ENOMEM;
-	}
+	const int32_t px = (int32_t)pts[index].x;
+	const int32_t py = (int32_t)pts[index].y;
+	const uint32_t cx = ((uint32_t)px - grid->min_x) / grid->cell_size;
+	const uint32_t cy = ((uint32_t)py - grid->min_y) / grid->cell_size;
 
-	// find the first neighbors for the starting point
-	if (get_neighbors(keypoints, index, max_distance, seeds) != OK) {
-		vector_destroy(seeds);
-		ddloge(TAG, "couldn't get_neighbors for index %zu", index);
-		return UNLUCKY;
-	}
+	const uint32_t x0 = (cx > 0) ? (cx - 1) : 0;
+	const uint32_t y0 = (cy > 0) ? (cy - 1) : 0;
+	const uint32_t x1 = (cx + 1 < grid->grid_w) ? (cx + 1) : (grid->grid_w - 1);
+	const uint32_t y1 = (cy + 1 < grid->grid_h) ? (cy + 1) : (grid->grid_h - 1);
 
-	// Check on Core Point: if there are not enough neighbors, it's noise
-	if (seeds->size < min_cluster_size) {
-		cctx->ids[index] = DBSCAN_POINT_NOISE;
-		vector_destroy(seeds);
-		return OK;
-	}
+	const uint32_t *offsets = grid->cell_offsets;
+	const uint32_t *sorted = grid->sorted_indices;
+	size_t count = 0;
 
-	// mark the starting point and its first neighbors with the current cluster ID
-	cctx->ids[index] = cctx->unique_count;
-	for (size_t i = 0; i < seeds->size; i++) {
-		size_t neighbor_index = *(size_t*)vector_get(seeds, i);
-		cctx->ids[neighbor_index] = cctx->unique_count;
-	}
-
-	vector_t *neighbors = vector_create(keypoints->size, sizeof(size_t));
-	// start bypassing the queue. seeds->size can grow dynamically during push_back
-	for (size_t seed_index = 0; seed_index < seeds->size; seed_index++) {
-		size_t current_index = *(size_t *)vector_get(seeds, seed_index);
-		if (!neighbors) {
-			vector_destroy(seeds);
-			ddloge(TAG, "couldn't vector_create neighbors");
-			return ENOMEM;
-		}
-
-		if (get_neighbors(keypoints, current_index, max_distance, neighbors) != OK) {
-			vector_destroy(neighbors);
-			vector_destroy(seeds);
-			ddloge(TAG, "couldn't get_neighbors");
-			return UNLUCKY;
-		}
-
-		// If the current point is also dense (Core Point), we expand the cluster
-		if (neighbors->size >= min_cluster_size) {
-			for (size_t j = 0; j < neighbors->size; j++) {
-				size_t n_index = *(size_t *)vector_get(neighbors, j);
-
-				// If the point has not been considered at all
-				if (cctx->ids[n_index] == DBSCAN_CLUSTER_POINT_UNCLASSIFIED) {
-					// mark it as "in the queue" so that other neighbors do not add it again
-					cctx->ids[n_index] = cctx->unique_count; 
-					vector_push_back(seeds, &n_index);
-				} 
-				// If it used to be noise, now it has become a peripheral point of the cluster
-				else if (cctx->ids[n_index] == DBSCAN_POINT_NOISE)
-					cctx->ids[n_index] = cctx->unique_count;
+	for (uint32_t ny = y0; ny <= y1; ny++) {
+		uint32_t row_base = ny * grid->grid_w;
+		for (uint32_t nx = x0; nx <= x1; nx++) {
+			uint32_t cell = row_base + nx;
+			uint32_t start = offsets[cell];
+			uint32_t end = offsets[cell + 1];
+			for (uint32_t k = start; k < end; k++) {
+				uint32_t other_idx = sorted[k];
+				if (other_idx == (uint32_t)index)
+					continue;
+				int32_t dx = px - (int32_t)pts[other_idx].x;
+				int32_t dy = py - (int32_t)pts[other_idx].y;
+				if (dx * dx + dy * dy <= max_dist_sq)
+					neighbors[count++] = other_idx;
 			}
 		}
-		neighbors->size = 0;
 	}
-	vector_destroy(neighbors);
+	return count;
+}
 
-	vector_destroy(seeds);
-	return OK;
+
+static inline size_t get_neighbors(
+	const pixel_coord_t *pts,
+	const size_t n,
+	const size_t index,
+	const int32_t max_dist_sq,
+	const dbscan_grid_t *grid,
+	uint32_t *neighbors
+) {
+	if (grid->enabled)
+		return get_neighbors_grid(pts, index, max_dist_sq, grid, neighbors);
+	return get_neighbors_linear(pts, n, index, max_dist_sq, neighbors);
+}
+
+
+/**
+ * @brief Expands a DBSCAN cluster from starting point using reusable BFS buffers.
+ * @return true if a new cluster was created, false if point was classified as noise.
+ */
+static bool expand_cluster(
+	const size_t index,
+	const int32_t max_dist_sq,
+	const uint8_t min_cluster_size,
+	const pixel_coord_t *pts,
+	const size_t n,
+	const dbscan_grid_t *grid,
+	clusters_context_t *cctx,
+	uint32_t *seeds,
+	uint32_t *neighbors
+) {
+	size_t seeds_size = get_neighbors(pts, n, index, max_dist_sq, grid, seeds);
+
+	// Core point check: if not enough neighbors, classify as noise
+	if (seeds_size < min_cluster_size) {
+		cctx->ids[index] = DBSCAN_POINT_NOISE;
+		return false;
+	}
+
+	const uint16_t cluster_id = cctx->unique_count;
+	cctx->ids[index] = cluster_id;
+	for (size_t i = 0; i < seeds_size; i++) {
+		cctx->ids[seeds[i]] = cluster_id;
+	}
+
+	// BFS queue traversal; seeds_size grows as unclassified neighbors are discovered
+	for (size_t seed_idx = 0; seed_idx < seeds_size; seed_idx++) {
+		uint32_t current_index = seeds[seed_idx];
+		size_t n_count = get_neighbors(pts, n, current_index, max_dist_sq, grid, neighbors);
+
+		if (n_count >= min_cluster_size) {
+			for (size_t j = 0; j < n_count; j++) {
+				uint32_t n_index = neighbors[j];
+				uint16_t cur_id = cctx->ids[n_index];
+
+				if (cur_id == DBSCAN_CLUSTER_POINT_UNCLASSIFIED) {
+					cctx->ids[n_index] = cluster_id;
+					seeds[seeds_size++] = n_index;
+				} else if (cur_id == DBSCAN_POINT_NOISE) {
+					cctx->ids[n_index] = cluster_id;
+				}
+			}
+		}
+	}
+
+	return true;
 }
 
 
@@ -132,6 +171,7 @@ typedef struct {
 	uint16_t max_y;
 } cluster_stat_t;
 
+
 static errno_t calculate_and_filter_cluster_centers(
 	clusters_context_t *cctx,
 	const vector_t *keypoints,
@@ -142,106 +182,225 @@ static errno_t calculate_and_filter_cluster_centers(
 		return EINVAL;
 	}
 
-	cluster_stat_t *stats = (cluster_stat_t *)calloc(cctx->unique_count, sizeof(cluster_stat_t));
-	if (!stats) {
-		return ENOMEM;
+	cluster_stat_t stats_stack[256];
+	cluster_stat_t *stats = stats_stack;
+	if (cctx->unique_count > 256) {
+		stats = (cluster_stat_t *)calloc(cctx->unique_count, sizeof(cluster_stat_t));
+		if (!stats)
+			return ENOMEM;
+	} else {
+		memset(stats, 0, cctx->unique_count * sizeof(cluster_stat_t));
 	}
 
-	// minimums init (maximums are 0 already due to calloc)
 	for (uint16_t g = 0; g < cctx->unique_count; g++) {
 		stats[g].min_x = 0xFFFF;
 		stats[g].min_y = 0xFFFF;
 	}
 
-	// first pass: each cluster metrics collection
-	for (size_t i = 0; i < keypoints->size; i++) {
-		uint16_t id = cctx->ids[i];
+	const pixel_coord_t *pts = (const pixel_coord_t *)keypoints->data;
+	const size_t n = keypoints->size;
+	const uint16_t *ids = cctx->ids;
+	const uint16_t unique_count = cctx->unique_count;
 
-		if (id == DBSCAN_POINT_NOISE || id == DBSCAN_CLUSTER_POINT_UNCLASSIFIED || id >= cctx->unique_count)
+	// First pass: collect per-cluster bounding boxes and coordinate sums
+	for (size_t i = 0; i < n; i++) {
+		uint16_t id = ids[i];
+		if (id >= unique_count)
 			continue;
 
-		pixel_coord_t *p = (pixel_coord_t *)vector_get(keypoints, i);
-		if (!p)
-			continue;
+		uint16_t px = pts[i].x;
+		uint16_t py = pts[i].y;
+		cluster_stat_t *st = &stats[id];
 
-		stats[id].sum_x += p->x;
-		stats[id].sum_y += p->y;
-		stats[id].count++;
+		st->sum_x += px;
+		st->sum_y += py;
+		st->count++;
 
-		if (p->x < stats[id].min_x) stats[id].min_x = p->x;
-		if (p->x > stats[id].max_x) stats[id].max_x = p->x;
-		if (p->y < stats[id].min_y) stats[id].min_y = p->y;
-		if (p->y > stats[id].max_y) stats[id].max_y = p->y;
+		if (px < st->min_x) st->min_x = px;
+		if (px > st->max_x) st->max_x = px;
+		if (py < st->min_y) st->min_y = py;
+		if (py > st->max_y) st->max_y = py;
 	}
 
-	// second pass: geometry, filtering and calculating final valid centers
-	for (uint16_t g = 0; g < cctx->unique_count; g++) {
-		if (stats[g].count == 0) {
-			continue; // skip empty clusters
-		}
+	const uint16_t max_w = (uint16_t)(vconf->frame_size.x * 4 / 10);
+	const uint16_t max_h = (uint16_t)(vconf->frame_size.y * 4 / 10);
+	const bool geo_filter = vconf->dbscan_conf.enable_geometric_filtering;
+
+	// Second pass: optional geometric filtering and centroid calculation
+	for (uint16_t g = 0; g < unique_count; g++) {
+		if (stats[g].count == 0)
+			continue;
 
 		uint16_t cluster_w = stats[g].max_x - stats[g].min_x + 1;
 		uint16_t cluster_h = stats[g].max_y - stats[g].min_y + 1;
 
-		// --- filtering clouds criterias ---
-		
-		// size > 40%
-		bool is_too_large = (cluster_w > (vconf->frame_size.x  * 4 / 10)) || 
-		                    (cluster_h > (vconf->frame_size.y * 4 / 10));
+		bool is_too_large = (cluster_w > max_w) || (cluster_h > max_h);
+		bool is_too_eccentric = (cluster_w * 2 > cluster_h * 7) || (cluster_h * 2 > cluster_w * 7);
 
-		// Sides relation > 3.5.
-		bool is_too_eccentric = (cluster_w * 2 > cluster_h * 7) || 
-		                        (cluster_h * 2 > cluster_w * 7);
-
-		if (vconf->dbscan_conf.enable_geometric_filtering && (is_too_large || is_too_eccentric)) {
+		if (geo_filter && (is_too_large || is_too_eccentric)) {
 			if (dbg_lvl >= 2)
 				ddlogw(TAG, "cluster %d filtered out (W:%d, H:%d)%s%s.", g, cluster_w, cluster_h,
 					is_too_large ? " too_large" : "", is_too_eccentric ? " too_eccentric" : "");
 		} else {
-			pixel_coord_t valid_center;
-			valid_center.x = (uint16_t)(stats[g].sum_x / stats[g].count);
-			valid_center.y = (uint16_t)(stats[g].sum_y / stats[g].count);
-			
+			pixel_coord_t valid_center = {
+				.x = (uint16_t)(stats[g].sum_x / stats[g].count),
+				.y = (uint16_t)(stats[g].sum_y / stats[g].count)
+			};
+
 			vector_push_back(cctx->centers, &valid_center);
-			
+
 			if (dbg_lvl >= 2)
 				ddlogi(TAG, "cluster %d center calculated: x=%d, y=%d", g, valid_center.x, valid_center.y);
 		}
 	}
 
-	free(stats);
+	if (stats != stats_stack)
+		free(stats);
 	return OK;
 }
+
 
 // Internal recursive function to allow merging centers without infinite recursion
 static clusters_context_t dbscan_core(
 	const vector_t *keypoints,
 	vision_conf_t *vconf,
 	const uint8_t dbg_lvl,
-	bool allow_merge
+	uint16_t min_clusters_count_merge
 ) {
-	assert(keypoints && vconf);
+	assert(vconf);
+	if (!keypoints || keypoints->size == 0)
+		return (clusters_context_t){0};
+
+	const size_t n = keypoints->size;
+	const pixel_coord_t *pts = (const pixel_coord_t *)keypoints->data;
 	dbscan_conf_t dconf = vconf->dbscan_conf;
 
 	clusters_context_t cctx = {
-		.ids = calloc(keypoints->size, sizeof(uint16_t)),
+		.ids = (uint16_t *)malloc(n * sizeof(uint16_t)),
 		.unique_count = 0,
 		.centers = NULL
 	};
-	if (!cctx.ids) {
+	if (!cctx.ids)
 		return (clusters_context_t){0};
-	}
+
+	// Fill with DBSCAN_CLUSTER_POINT_UNCLASSIFIED (0xFFFF) via fast memset
+	memset(cctx.ids, 0xFF, n * sizeof(uint16_t));
 
 	uint16_t max_distance = dconf.max_distance;
-	if (max_distance == 0) max_distance = 1;
+	if (max_distance == 0)
+		max_distance = 1;
+	const int32_t max_dist_sq = (int32_t)max_distance * (int32_t)max_distance;
 
-	for (size_t i = 0; i < keypoints->size; i++)
-		cctx.ids[i] = DBSCAN_CLUSTER_POINT_UNCLASSIFIED;
+	// Reusable BFS scratch buffers (allocated once per dbscan_core call)
+	uint32_t seeds_stack[DBSCAN_STACK_PTS_CAP];
+	uint32_t neighbors_stack[DBSCAN_STACK_PTS_CAP];
+	uint32_t *seeds = seeds_stack;
+	uint32_t *neighbors = neighbors_stack;
 
-	for (size_t i = 0; i < keypoints->size; i++)
-		if (cctx.ids[i] == DBSCAN_CLUSTER_POINT_UNCLASSIFIED)
-			if (expand_cluster(i, max_distance, dconf.min_cluster_size, keypoints, &cctx) == OK)
+	if (n > DBSCAN_STACK_PTS_CAP) {
+		seeds = (uint32_t *)malloc(n * sizeof(uint32_t));
+		neighbors = (uint32_t *)malloc(n * sizeof(uint32_t));
+		if (!seeds || !neighbors) {
+			free(seeds);
+			free(neighbors);
+			free(cctx.ids);
+			return (clusters_context_t){0};
+		}
+	}
+
+	// Build uniform spatial grid for O(N) neighbor queries when point count warrants it
+	uint32_t offsets_stack[DBSCAN_STACK_CELLS_CAP + 1];
+	uint32_t cursor_stack[DBSCAN_STACK_CELLS_CAP];
+	uint32_t sorted_stack[DBSCAN_STACK_PTS_CAP];
+	uint32_t *cell_offsets = NULL;
+	uint32_t *cell_cursor = NULL;
+	uint32_t *sorted_indices = NULL;
+
+	dbscan_grid_t grid = {.enabled = false};
+
+	if (n >= DBSCAN_GRID_MIN_PTS) {
+		uint16_t min_x = pts[0].x, max_x = pts[0].x;
+		uint16_t min_y = pts[0].y, max_y = pts[0].y;
+		for (size_t i = 1; i < n; i++) {
+			if (pts[i].x < min_x) min_x = pts[i].x;
+			else if (pts[i].x > max_x) max_x = pts[i].x;
+			if (pts[i].y < min_y) min_y = pts[i].y;
+			else if (pts[i].y > max_y) max_y = pts[i].y;
+		}
+
+		uint32_t cell_size = (uint32_t)max_distance;
+		uint32_t grid_w = ((uint32_t)(max_x - min_x) / cell_size) + 1;
+		uint32_t grid_h = ((uint32_t)(max_y - min_y) / cell_size) + 1;
+		uint64_t total_cells = (uint64_t)grid_w * (uint64_t)grid_h;
+
+		if (total_cells <= DBSCAN_MAX_GRID_CELLS) {
+			uint32_t num_cells = (uint32_t)total_cells;
+			cell_offsets = (num_cells <= DBSCAN_STACK_CELLS_CAP)
+				? offsets_stack
+				: (uint32_t *)malloc((num_cells + 1) * sizeof(uint32_t));
+			cell_cursor = (num_cells <= DBSCAN_STACK_CELLS_CAP)
+				? cursor_stack
+				: (uint32_t *)malloc(num_cells * sizeof(uint32_t));
+			sorted_indices = (n <= DBSCAN_STACK_PTS_CAP)
+				? sorted_stack
+				: (uint32_t *)malloc(n * sizeof(uint32_t));
+
+			if (cell_offsets && cell_cursor && sorted_indices) {
+				memset(cell_offsets, 0, (num_cells + 1) * sizeof(uint32_t));
+
+				// Pass 1: histogram point counts per cell
+				for (size_t i = 0; i < n; i++) {
+					uint32_t cx = ((uint32_t)pts[i].x - min_x) / cell_size;
+					uint32_t cy = ((uint32_t)pts[i].y - min_y) / cell_size;
+					cell_offsets[cy * grid_w + cx + 1]++;
+				}
+
+				// Pass 2: prefix sum
+				for (uint32_t c = 1; c <= num_cells; c++) {
+					cell_offsets[c] += cell_offsets[c - 1];
+				}
+				memcpy(cell_cursor, cell_offsets, num_cells * sizeof(uint32_t));
+
+				// Pass 3: scatter point indices into cell buckets
+				for (size_t i = 0; i < n; i++) {
+					uint32_t cx = ((uint32_t)pts[i].x - min_x) / cell_size;
+					uint32_t cy = ((uint32_t)pts[i].y - min_y) / cell_size;
+					uint32_t cell = cy * grid_w + cx;
+					sorted_indices[cell_cursor[cell]++] = (uint32_t)i;
+				}
+
+				grid = (dbscan_grid_t){
+					.min_x = min_x,
+					.min_y = min_y,
+					.cell_size = cell_size,
+					.grid_w = grid_w,
+					.grid_h = grid_h,
+					.num_cells = num_cells,
+					.cell_offsets = cell_offsets,
+					.sorted_indices = sorted_indices,
+					.enabled = true
+				};
+			}
+		}
+	}
+
+	for (size_t i = 0; i < n; i++) {
+		if (cctx.ids[i] == DBSCAN_CLUSTER_POINT_UNCLASSIFIED) {
+			if (cctx.unique_count >= DBSCAN_CLUSTER_MAX_UNIQUE_COUNT)
+				break;
+			if (expand_cluster(i, max_dist_sq, dconf.min_cluster_size, pts, n, &grid, &cctx, seeds, neighbors)) {
 				cctx.unique_count++;
+			}
+		}
+	}
+
+	if (cell_offsets && cell_offsets != offsets_stack) free(cell_offsets);
+	if (cell_cursor && cell_cursor != cursor_stack) free(cell_cursor);
+	if (sorted_indices && sorted_indices != sorted_stack) free(sorted_indices);
+	if (n > DBSCAN_STACK_PTS_CAP) {
+		free(seeds);
+		free(neighbors);
+	}
 
 	if (cctx.unique_count == 0)
 		return cctx;
@@ -255,7 +414,7 @@ static clusters_context_t dbscan_core(
 	calculate_and_filter_cluster_centers(&cctx, keypoints, vconf, dbg_lvl);
 
 	// --- SECONDARY DBSCAN: MERGE CLOUDS OF CENTERS ---
-	if (allow_merge && cctx.centers->size > DBSCAN_MIN_CLUSTERS_COUNT_MERGE_DEFAULT) {
+	if (min_clusters_count_merge && cctx.centers->size > min_clusters_count_merge) {
 		if (dbg_lvl) {
 			ddlogw(TAG, "too many centers (%zu). Running secondary DBSCAN to merge them...", cctx.centers->size);
 		}
@@ -267,8 +426,8 @@ static clusters_context_t dbscan_core(
 		vconf->dbscan_conf.enable_geometric_filtering = false;
 		vconf->dbscan_conf.max_distance = orig_dconf.max_distance * 2;
 
-		// Call core recursively on the centers vector. allow_merge = false prevents infinite recursion
-		clusters_context_t merged_cctx = dbscan_core(cctx.centers, vconf, dbg_lvl, false);
+		// Call core recursively on the centers vector. min_clusters_count_merge = 0 prevents infinite recursion
+		clusters_context_t merged_cctx = dbscan_core(cctx.centers, vconf, dbg_lvl, 0);
 
 		// Restore original config
 		vconf->dbscan_conf = orig_dconf;
@@ -281,6 +440,7 @@ static clusters_context_t dbscan_core(
 
 	return cctx;
 }
+
 
 clusters_context_t dbscan(
 	const vector_t *keypoints,
