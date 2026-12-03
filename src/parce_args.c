@@ -1,47 +1,29 @@
+#include <assert.h>
+#include <errno.h>
 #include <getopt.h>
-#include <iso646.h>
+#include <limits.h>
+#include <math.h>
 #include <stdint.h>
 #include <stdio.h>
-#include <math.h>
-#include <sys/stat.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
-#include <assert.h>
+#include <dirent.h>
 
 #include "defs.h"
 #include "img_io.h"
-#include "vision.h"
 #include "parce_toml.h"
+#include "vision.h"
 
 #define TAG "parce_args "
 
-#define CONFIG_PATH_DEFAULT "config.toml"
-
-static bool dbg_lvl_explicitly_set = false;
-
-static inline void print_help() {
-	printf("\
-version %s\n\
--h --help\n\
--c --config        path to toml config file (default: config.toml)\n\
--i --input         path to image file or directory\n\
--o --output_dir    path to folder for frames output\n\
--d --dim_coef      0 - %d, 0 is black img output, points only, default %d\n\
-   --output_video  path to video saving location, default %s\n\
-   --dbg_lvl       0 | 1 | 2\n\n\
-examples:\n\
-   $ ./bin -c config.toml -i expl.jpg\n\
-   $ ./bin -c config.toml assets/mavic_in_bush.jpg\n\
-   $ ./bin expl.png\n",
-		VERSION, MAX_DIM_COEF, DIM_COEF_DEFAULT, OUTPUT_VIDEO_PATH_DEFAULT
-	);
-}
-
+#define VCONF_PATH_DEFAULT "vconf.toml"
 
 #define OPT_OUTPUT_VIDEO 1001
 #define OPT_DBG_LVL      1002
 
-static struct option longopts[] = {
+static const struct option longopts[] = {
 	{"help", no_argument, NULL, 'h'},
 	{"config", required_argument, NULL, 'c'},
 	{"threads", required_argument, NULL, 'j'},
@@ -53,20 +35,43 @@ static struct option longopts[] = {
 	{NULL, 0, NULL, 0}
 };
 
+static inline void print_help(void) {
+	printf("\
+version %s\n\
+-h --help\n\
+-c --config        path to toml vision config file (default: %s)\n\
+-j --threads       worker thread count\n\
+-i --input         path to image file or directory\n\
+-o --output_dir    path to folder for frames output\n\
+-d --dim_coef      0 - %d, 0 is black img output, points only, default %d\n\
+   --output_video  path to video saving location, default %s\n\
+   --dbg_lvl       0 | 1 | 2\n\n\
+examples:\n\
+   $ ./bin -c vconf.toml -i expl.jpg\n\
+   $ ./bin -c vconf.toml assets/mavic_in_bush.jpg\n\
+   $ ./bin expl.png\n",
+		VERSION, VCONF_PATH_DEFAULT, MAX_DIM_COEF, DIM_COEF_DEFAULT, OUTPUT_VIDEO_PATH_DEFAULT
+	);
+}
 
-/**
- * @brief returns 1 if file exists, 2 if dir, 0 if noone
- * 
- * @param path <char *> filename or dirname
- */
-static enum IO_MODES file_or_dir_exists(
-	const char *path
-) {
-	if (!path)
+static errno_t copy_path(char *dst, size_t dst_sz, const char *src, const char *what) {
+	if (!src || !src[0]) {
+		ddloge(TAG, "empty %s path", what);
+		return EINVAL;
+	}
+	int written = snprintf(dst, dst_sz, "%s", src);
+	if (written < 0 || (size_t)written >= dst_sz) {
+		ddloge(TAG, "%s path is too long: \"%s\"", what, src);
+		return ENAMETOOLONG;
+	}
+	return OK;
+}
+
+static enum IO_MODES file_or_dir_exists(const char *path) {
+	if (!path || !path[0])
 		return not_selected;
 
 	struct stat stats;
-	
 	if (stat(path, &stats) != 0)
 		return not_selected;
 
@@ -75,41 +80,39 @@ static enum IO_MODES file_or_dir_exists(
 
 	if (S_ISDIR(stats.st_mode))
 		return input_img_dir;
-	
+
 	return not_selected;
 }
 
-
-static errno_t organize_input(
-	const char *input_file_or_dir_name,
-	main_conf_t *conf
-) {
-	img_io_conf_t *iio_conf = conf->img_io_conf;
-	switch (file_or_dir_exists(input_file_or_dir_name)) {
-	case single_img_file:
-		snprintf(iio_conf->input_filepath, sizeof(iio_conf->input_filepath), "%s", input_file_or_dir_name);
-		iio_conf->io_mode = single_img_file;
-		if (!dbg_lvl_explicitly_set)
-			conf->dbg_lvl = 2;
-		break;
-	case input_img_dir:
-		snprintf(iio_conf->input_img_dir, sizeof(iio_conf->input_img_dir), "%s", input_file_or_dir_name);
-		iio_conf->io_mode = input_img_dir;
-		break;
-	case not_selected:
-		ddloge(TAG, "input file/dir %s does not exist", input_file_or_dir_name);
-		return EINVAL;
-	default:
-		ddloge(TAG, "impossible case default, %s", input_file_or_dir_name);
+static errno_t organize_input(const char *input_path, img_io_conf_t *iio_conf) {
+	if (iio_conf->io_mode != not_selected) {
+		ddloge(TAG, "input specified multiple times (\"%s\")", input_path);
 		return EINVAL;
 	}
-	return OK;
+
+	switch (file_or_dir_exists(input_path)) {
+	case single_img_file: {
+		errno_t err = copy_path(iio_conf->input_filepath, sizeof(iio_conf->input_filepath), input_path, "input file");
+		if (err != OK)
+			return err;
+		iio_conf->io_mode = single_img_file;
+		return OK;
+	}
+	case input_img_dir: {
+		errno_t err = copy_path(iio_conf->input_img_dir, sizeof(iio_conf->input_img_dir), input_path, "input dir");
+		if (err != OK)
+			return err;
+		iio_conf->io_mode = input_img_dir;
+		return OK;
+	}
+	case not_selected:
+	default:
+		ddloge(TAG, "input file/dir \"%s\" does not exist", input_path ? input_path : "");
+		return EINVAL;
+	}
 }
 
-
-static errno_t ensure_dir(
-	const char *path
-) {
+static errno_t ensure_dir(const char *path) {
 	switch (file_or_dir_exists(path)) {
 	case input_img_dir:
 		return OK;
@@ -118,71 +121,110 @@ static errno_t ensure_dir(
 		return EINVAL;
 	case not_selected:
 		if (mkdir(path, 0777) == -1) {
-			ddloge(TAG, "failed to create directory \"%s\"", path);
-			return errno;
+			ddloge(TAG, "failed to create directory \"%s\": %s", path, strerror(errno));
+			return errno ? errno : EINVAL;
 		}
 		ddlogw(TAG, "directory \"%s\" does not exist, created", path);
 		return OK;
 	default:
-		ddloge(TAG, "impossible case default, \"%s\"", path);
 		return EINVAL;
 	}
 }
 
+static errno_t ensure_parent_dir(const char *filepath) {
+	const char *slash = strrchr(filepath, '/');
+	if (!slash || slash == filepath)
+		return OK;
 
-static errno_t organize_img_output(
-	const char *output_file_or_dir_name
-) {
-	errno_t err = ensure_dir(output_file_or_dir_name);
+	size_t dir_len = (size_t)(slash - filepath);
+	char parent[STR_MAX_LEN + 1];
+	if (dir_len >= sizeof(parent))
+		return ENAMETOOLONG;
+
+	memcpy(parent, filepath, dir_len);
+	parent[dir_len] = '\0';
+	return ensure_dir(parent);
+}
+
+static errno_t clear_dir(const char *path) {
+    DIR *d = opendir(path);
+    if (!d)
+    	return EINVAL;
+
+    struct dirent *e;
+    char buf[STR_MAX_LEN];
+
+    while ((e = readdir(d))) {
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
+        	continue;
+        
+        snprintf(buf, sizeof(buf), "%s/%s", path, e->d_name);
+        
+        if (remove(buf) != 0) { // Fails if buf is a non-empty directory
+            clear_dir(buf);
+            rmdir(buf);
+        }
+    }
+    return closedir(d);
+}
+
+static errno_t organize_img_output(const char *output_dir) {
+	errno_t err = ensure_dir(output_dir);
 	if (err != OK)
 		return err;
 
 	char intermediate[STR_MAX_LEN + sizeof(INTERMEDIATE_IMAGES_SUBDIR) + 2];
 	int written = snprintf(intermediate, sizeof(intermediate), "%s/%s",
-		output_file_or_dir_name, INTERMEDIATE_IMAGES_SUBDIR);
+		output_dir, INTERMEDIATE_IMAGES_SUBDIR);
 	if (written < 0 || (size_t)written >= sizeof(intermediate)) {
-		ddloge(TAG, "intermediate path overflowed for \"%s\"", output_file_or_dir_name);
-		return ENOMEM;
+		ddloge(TAG, "intermediate path overflowed for \"%s\"", output_dir);
+		return ENAMETOOLONG;
 	}
-	return ensure_dir(intermediate);
+	
+	if (ensure_dir(intermediate) != OK)
+		return UNLUCKY;
+
+	return clear_dir(intermediate);
 }
 
+static errno_t init_default_conf(main_conf_t *conf) {
+	img_io_conf_t *iio_conf = calloc(1, sizeof(img_io_conf_t));
+	vision_conf_t *vconf = calloc(1, sizeof(vision_conf_t));
+	if (!iio_conf || !vconf) {
+		free(iio_conf);
+		free(vconf);
+		conf->img_io_conf = NULL;
+		conf->vision_conf = NULL;
+		ddloge(TAG, "out of memory allocating configuration");
+		return ENOMEM;
+	}
 
-static float dbscan_max_distance_diagonal_percent = DBSCAN_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT;
-static float track_max_distance_diagonal_percent = TRACK_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT;
+	conf->img_io_conf = iio_conf;
+	conf->vision_conf = vconf;
 
-static errno_t init_default_conf(
-	main_conf_t *conf
-) {
-	conf->img_io_conf = malloc(sizeof(img_io_conf_t));
-	conf->vision_conf = malloc(sizeof(vision_conf_t));
-	img_io_conf_t *iio_conf = conf->img_io_conf;
-	vision_conf_t *vconf = conf->vision_conf;
-
-	*iio_conf = (img_io_conf_t){
-		.dim_coef = DIM_COEF_DEFAULT,
-		.img_diagonal = 0
-	};
-
+	iio_conf->dim_coef = DIM_COEF_DEFAULT;
+	iio_conf->io_mode = not_selected;
 	snprintf(iio_conf->output_dir, sizeof(iio_conf->output_dir), "%s", OUTPUT_IMG_DIR_DEFAULT);
 	snprintf(iio_conf->output_video_path, sizeof(iio_conf->output_video_path), "%s", OUTPUT_VIDEO_PATH_DEFAULT);
 
-	dbscan_max_distance_diagonal_percent = DBSCAN_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT;
-	track_max_distance_diagonal_percent = TRACK_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT;
-
 	*vconf = (vision_conf_t){
-		.frame_size = (pixel_coord_t){.x = 0, .y = 0},	// inits fully while image io
+		.frame_size = {.x = 0, .y = 0},
 		.fast9_threshold = FAST9_DEFAULT_THRESHOLD,
-		.dbscan_conf.max_distance = 0,
-		.dbscan_conf.min_cluster_size = DBSCAN_MIN_CLUSTER_SIZE_DEFAULT,
-		.dbscan_conf.min_clusters_count_merge = DBSCAN_MIN_CLUSTERS_COUNT_MERGE_DEFAULT,
-		.dbscan_conf.enable_geometric_filtering = DBSCAN_ENABLE_GEOMETRIC_FILTERING_DEFAULT,
-		.track_conf.max_distance = 0,
-		.track_conf.max_missed = TRACK_MAX_MISSED_DEFAULT,
-		.track_conf.deviation_squared_threshold = TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT,
-		.track_conf.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT,
-		.track_conf.confidence_hardness = TRACK_CONFIDENCE_HARDNESS_DEFAULT
+		.dbscan_conf = {
+			.max_distance = 1,
+			.min_cluster_size = DBSCAN_MIN_CLUSTER_SIZE_DEFAULT,
+			.min_clusters_count_merge = DBSCAN_MIN_CLUSTERS_COUNT_MERGE_DEFAULT,
+			.enable_geometric_filtering = DBSCAN_ENABLE_GEOMETRIC_FILTERING_DEFAULT,
+		},
+		.track_conf = {
+			.max_distance = 1,
+			.max_missed = TRACK_MAX_MISSED_DEFAULT,
+			.deviation_squared_threshold = TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT,
+			.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT,
+			.confidence_hardness = TRACK_CONFIDENCE_HARDNESS_DEFAULT,
+		},
 	};
+
 	conf->dbg_lvl = 0;
 	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
 	conf->nprocs = (ncpu > 1) ? (uint16_t)(ncpu - 1) : 1;
@@ -190,37 +232,39 @@ static errno_t init_default_conf(
 	return OK;
 }
 
-
 static int32_t parce_int(
-	char *optarg,
+	const char *optarg,
 	int32_t bound0,
 	int32_t bound1,
 	int32_t default_val
 ) {
-	char *endptr = NULL;
-	int32_t val = strtol(optarg, &endptr, 10);
-	if (endptr == optarg || val < bound0 || val > bound1) {
-		ddloge(TAG, "Invalid %s value: %d", optarg, val);
+	if (!optarg || !optarg[0]) {
+		ddloge(TAG, "empty integer argument, using default %d", default_val);
 		return default_val;
 	}
-	return val;
+	errno = 0;
+	char *endptr = NULL;
+	long val = strtol(optarg, &endptr, 10);
+	if (errno == ERANGE || endptr == optarg || *endptr != '\0' || val < bound0 || val > bound1) {
+		ddloge(TAG, "invalid integer \"%s\" (expected %d..%d), using default %d",
+			optarg, bound0, bound1, default_val);
+		return default_val;
+	}
+	return (int32_t)val;
 }
 
-
-static inline void print_vconf(
-	const vision_conf_t *vconf
-) {
+static inline void print_vconf(const vision_conf_t *vconf) {
 	ddlogi(TAG, "vision config:\n\
-fast9_threshold %d\n\
-dbscan_max_distance %d\n\
-dbscan_min_cluster_size %d\n\
-dbscan_min_clusters_count_merge %d\n\
+fast9_threshold %u\n\
+dbscan_max_distance %u\n\
+dbscan_min_cluster_size %u\n\
+dbscan_min_clusters_count_merge %u\n\
 dbscan_enable_geometric_filtering %s\n\
-track_max_distance %d\n\
-track_max_missed %d\n\
-track_deviation_squared_threshold %d\n\
-track_prediction_steps %d\n\
-track_confidence_hardness %.2f",\
+track_max_distance %u\n\
+track_max_missed %u\n\
+track_deviation_squared_threshold %u\n\
+track_prediction_steps %u\n\
+track_confidence_hardness %.2f",
 		vconf->fast9_threshold,
 		vconf->dbscan_conf.max_distance,
 		vconf->dbscan_conf.min_cluster_size,
@@ -234,201 +278,225 @@ track_confidence_hardness %.2f",\
 	);
 }
 
-
-static inline void cfg_get_u64(toml_datum_t tab, const char *k1, const char *k2, void *dst, size_t sz) {
-	toml_datum_t d = toml_get(tab, k1);
+static inline toml_datum_t cfg_lookup(toml_datum_t tab, const char *k1, const char *k2) {
+	toml_datum_t d = toml_seek(tab, k1);
 	if (d.type == TOML_UNKNOWN && k2)
-		d = toml_seek(tab, k2);
-	if (d.type == TOML_INT64) {
-		if (sz == sizeof(uint8_t))
-			*(uint8_t *)dst = (uint8_t)d.u.int64;
-		else if (sz == sizeof(uint16_t))
-			*(uint16_t *)dst = (uint16_t)d.u.int64;
-	}
+		d = toml_get(tab, k2);
+	return d;
 }
 
-static inline void cfg_get_f64(toml_datum_t tab, const char *k1, const char *k2, void *dst, size_t sz) {
-	toml_datum_t d = toml_get(tab, k1);
-	if (d.type == TOML_UNKNOWN && k2)
-		d = toml_seek(tab, k2);
+static void cfg_get_u16_clamped(
+	toml_datum_t tab,
+	const char *k1,
+	const char *k2,
+	uint16_t min_v,
+	uint16_t max_v,
+	uint16_t *dst
+) {
+	toml_datum_t d = cfg_lookup(tab, k1, k2);
+	if (d.type != TOML_INT64)
+		return;
 
+	int64_t v = d.u.int64;
+	if (v < (int64_t)min_v) {
+		ddlogw(TAG, "%s = %lld clamped to %u", k1, (long long)v, min_v);
+		v = min_v;
+	} else if (v > (int64_t)max_v) {
+		ddlogw(TAG, "%s = %lld clamped to %u", k1, (long long)v, max_v);
+		v = max_v;
+	}
+	*dst = (uint16_t)v;
+}
+
+static void cfg_get_u8_clamped(
+	toml_datum_t tab,
+	const char *k1,
+	const char *k2,
+	uint8_t min_v,
+	uint8_t max_v,
+	uint8_t *dst
+) {
+	uint16_t cur = *dst;
+	cfg_get_u16_clamped(tab, k1, k2, min_v, max_v, &cur);
+	*dst = (uint8_t)cur;
+}
+
+static errno_t cfg_get_f32(
+	toml_datum_t tab,
+	const char *k1,
+	const char *k2,
+	float *dst,
+	float bound0,
+	float bound1,
+	float default_val
+) {
+	toml_datum_t d = cfg_lookup(tab, k1, k2);
 	double val = 0.0;
 	if (d.type == TOML_FP64)
 		val = d.u.fp64;
 	else if (d.type == TOML_INT64)
 		val = (double)d.u.int64;
 	else
-		return;
+		return UNLUCKY;
 
-	if (sz == sizeof(float))
-		*(float *)dst = (float)val;
-	else if (sz == sizeof(double))
-		*(double *)dst = val;
-}
-
-static errno_t parse_toml_config(
-	const char *filepath,
-	main_conf_t *conf
-) {
-	if (!filepath)
-		return EINVAL;
-
-	toml_result_t result = toml_parse_file_ex(filepath);
-	if (!result.ok) {
-		ddloge(TAG, "failed to parse TOML config \"%s\": %s", filepath, result.errmsg);
-		toml_free(result);
-		return EINVAL;
+	if (!isfinite(val)) {
+		ddlogw(TAG, "ignoring non-finite value for %s", k1);
+		*dst = default_val;
+		return UNLUCKY;
 	}
-
-	img_io_conf_t *iio_conf = conf->img_io_conf;
-	vision_conf_t *vconf = conf->vision_conf;
-	toml_datum_t t = result.toptab;
-
-	toml_datum_t d = toml_get(t, "intermediate_dir");
-	if (d.type == TOML_UNKNOWN) d = toml_get(t, "output_dir");
-	if (d.type == TOML_STRING && d.u.s)
-		snprintf(iio_conf->output_dir, sizeof(iio_conf->output_dir), "%s", d.u.s);
-
-	d = toml_get(t, "output_video");
-	if (d.type == TOML_UNKNOWN) d = toml_get(t, "output_video_path");
-	if (d.type == TOML_STRING && d.u.s) {
-		const char *slash = strchr(d.u.s, '/');
-		if (d.u.s[0] == '$' && slash)
-			snprintf(iio_conf->output_video_path, sizeof(iio_conf->output_video_path), "%s/%s", iio_conf->output_dir, slash + 1);
-		else
-			snprintf(iio_conf->output_video_path, sizeof(iio_conf->output_video_path), "%s", d.u.s);
+	if (val <= bound0 || val >= bound1) {
+		ddloge(TAG, "ignoring out of boundry (%f - %f) value for %s", bound0, bound1, k1);
+		*dst = default_val;
+		return UNLUCKY;
 	}
-
-	d = toml_get(t, "dbg_lvl");
-	if (d.type == TOML_INT64) {
-		conf->dbg_lvl = (uint8_t)d.u.int64;
-		dbg_lvl_explicitly_set = true;
-	}
-
-	d = toml_get(t, "dim_coefficient");
-	if (d.type == TOML_UNKNOWN) d = toml_get(t, "dim_coef");
-	if (d.type == TOML_INT64 && d.u.int64 >= 0 && d.u.int64 <= MAX_DIM_COEF)
-		iio_conf->dim_coef = (uint8_t)d.u.int64;
-	
-	cfg_get_u64(t, "fast9_threshold", NULL, &vconf->fast9_threshold, sizeof(uint8_t));
-	cfg_get_f64(t, "dbscan_max_distance", "dbscan.max_distance", &dbscan_max_distance_diagonal_percent, sizeof(float));
-	cfg_get_u64(t, "dbscan_min_cluster_size", "dbscan.min_cluster_size", &vconf->dbscan_conf.min_cluster_size, sizeof(uint8_t));
-	cfg_get_u64(t, "dbscan_min_clusters_count_merge", "dbscan.min_clusters_count_merge", &vconf->dbscan_conf.min_clusters_count_merge, sizeof(uint16_t));
-	cfg_get_f64(t, "track_max_distance", "track.max_distance", &track_max_distance_diagonal_percent, sizeof(float));
-	cfg_get_u64(t, "track_max_missed", "track.max_missed", &vconf->track_conf.max_missed, sizeof(uint16_t));
-	cfg_get_u64(t, "track_deviation_squared_threshold", "track.deviation_squared_threshold", &vconf->track_conf.deviation_squared_threshold, sizeof(uint16_t));
-	cfg_get_u64(t, "track_prediction_steps", "track.prediction_steps", &vconf->track_conf.prediction_steps, sizeof(uint8_t));
-	cfg_get_f64(t, "track_confidence_hardness", "track.confidence_hardness", &vconf->track_conf.confidence_hardness, sizeof(float));
-	if (vconf->track_conf.confidence_hardness < 0.0f) {
-		ddlogw(TAG, "track.confidence_hardness < 0 clamped to 0.0");
-		vconf->track_conf.confidence_hardness = 0.0f;
-	}
-	d = toml_get(t, "dbscan_enable_geometric_filtering");
-	if (d.type == TOML_UNKNOWN) d = toml_seek(t, "dbscan.enable_geometric_filtering");
-	if (d.type == TOML_BOOLEAN) vconf->dbscan_conf.enable_geometric_filtering = d.u.boolean;
-
-	d = toml_get(t, "input");
-	if (d.type == TOML_STRING && d.u.s && d.u.s[0])
-		organize_input(d.u.s, conf);
-
-	toml_free(result);
-	ddlogi(TAG, "loaded config from \"%s\"", filepath);
+	*dst = (float)val;
 	return OK;
 }
 
-
-static const char *find_config_file_arg(int argc, char **argv) {
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-c") == 0 || strcmp(argv[i], "--config") == 0) {
-			if (i + 1 < argc && argv[i + 1][0] != '-') {
-				return argv[i + 1];
-			}
-			return CONFIG_PATH_DEFAULT;
-		}
-		if (strncmp(argv[i], "--config=", 9) == 0) return argv[i] + 9;
-		if (strncmp(argv[i], "-c", 2) == 0 && argv[i][2]) return argv[i] + 2;
-	}
-	return CONFIG_PATH_DEFAULT;
+static inline uint16_t diag_pct_to_px(uint16_t img_diagonal, float pct) {
+	if (img_diagonal == 0 || pct <= 0.0f)
+		return 1;
+	double px = round((double)img_diagonal * (double)pct / 100.0);
+	if (px < 1.0)
+		return 1;
+	if (px > (double)UINT16_MAX)
+		return UINT16_MAX;
+	return (uint16_t)px;
 }
 
+static errno_t load_vconf(
+	const char *explicit_vconf_path,
+	vision_conf_t *vconf,
+	uint16_t img_diagonal
+) {
+	float dbscan_diag_pct = DBSCAN_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT;
+	float track_diag_pct = TRACK_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT;
+
+	const char *filepath = NULL;
+	if (explicit_vconf_path) {
+		if (access(explicit_vconf_path, F_OK) != 0) {
+			ddloge(TAG, "specified vision config file \"%s\" not found", explicit_vconf_path);
+			return EINVAL;
+		}
+		filepath = explicit_vconf_path;
+	} else if (access(VCONF_PATH_DEFAULT, F_OK) == 0) {
+		filepath = VCONF_PATH_DEFAULT;
+	}
+
+	if (filepath) {
+		toml_result_t result = toml_parse_file_ex(filepath);
+		if (!result.ok) {
+			ddloge(TAG, "failed to parse TOML vision config \"%s\": %s", filepath, result.errmsg);
+			toml_free(result);
+			return EINVAL;
+		}
+
+		toml_datum_t t = result.toptab;
+
+		cfg_get_u8_clamped(t, "fast9_threshold", "fast9.threshold", 0, UINT8_MAX, &vconf->fast9_threshold);
+
+		cfg_get_f32(t, "dbscan.max_distance", "dbscan_max_distance", &dbscan_diag_pct, 0.0f, 100.0f, DBSCAN_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT);
+		cfg_get_u8_clamped(t, "dbscan.min_cluster_size", "dbscan_min_cluster_size", 1, UINT8_MAX, &vconf->dbscan_conf.min_cluster_size);
+		cfg_get_u16_clamped(t, "dbscan.min_clusters_count_merge", "dbscan_min_clusters_count_merge", 0, UINT16_MAX, &vconf->dbscan_conf.min_clusters_count_merge);
+		toml_datum_t d = cfg_lookup(t, "dbscan.enable_geometric_filtering", "dbscan_enable_geometric_filtering");
+		if (d.type == TOML_BOOLEAN)
+			vconf->dbscan_conf.enable_geometric_filtering = d.u.boolean;
+
+		cfg_get_f32(t, "track.max_distance", "track_max_distance", &track_diag_pct, 0.0f, 100.0f, TRACK_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT);
+		cfg_get_u16_clamped(t, "track.max_missed", "track_max_missed", 0, UINT16_MAX, &vconf->track_conf.max_missed);
+		cfg_get_u16_clamped(t, "track.deviation_squared_threshold", "track_deviation_squared_threshold", 0, UINT16_MAX, &vconf->track_conf.deviation_squared_threshold);
+		cfg_get_u8_clamped(t, "track.prediction_steps", "track_prediction_steps", 0, TRACK_PREDICTION_STEPS_MAX, &vconf->track_conf.prediction_steps);
+		cfg_get_f32(t, "track.confidence_hardness", "track_confidence_hardness", &vconf->track_conf.confidence_hardness, 0.0f, 100.0f, TRACK_CONFIDENCE_HARDNESS_DEFAULT);
+
+		toml_free(result);
+		ddlogi(TAG, "loaded vision config from \"%s\"", filepath);
+	}
+
+	vconf->dbscan_conf.max_distance = diag_pct_to_px(img_diagonal, dbscan_diag_pct);
+	vconf->track_conf.max_distance = diag_pct_to_px(img_diagonal, track_diag_pct);
+	return OK;
+}
 
 static errno_t apply_opts(
 	main_conf_t *conf,
-	int argc, char **argv
+	int argc, char **argv,
+	const char **vconf_path_out
 ) {
-	assert(conf && argc && argv);
-	int opt;
-	char shortopts[] = "c:j:i:o:d:h";
+	assert(conf && argc > 0 && argv && vconf_path_out);
+	const char shortopts[] = ":c:j:i:o:d:h";
 	img_io_conf_t *iio_conf = conf->img_io_conf;
+
+	long ncpu = sysconf(_SC_NPROCESSORS_ONLN);
+	int32_t max_threads = (ncpu > 0 && ncpu <= UINT16_MAX) ? (int32_t)ncpu : 1;
+
+	opterr = 0;
 	optind = 1;
-	while ((opt = getopt_long(
-		argc,
-		argv,
-		shortopts,
-		longopts,
-		NULL)) != -1
-	) {
+	int opt;
+	while ((opt = getopt_long(argc, argv, shortopts, longopts, NULL)) != -1) {
 		switch (opt) {
 		case 'c':
-			// wtf, agy removed
-			// strcpy(config_file, optarg);  // config_file became config.toml
-			break;
-		case 'j':
-			conf->nprocs = parce_int(optarg, 1, (int32_t)sysconf(_SC_NPROCESSORS_ONLN), (uint16_t)sysconf(_SC_NPROCESSORS_ONLN) - 1);
-			break;
-		case 'i':
-			if (organize_input(optarg, conf) != OK) {
-				ddloge(TAG, "organize_input failed");
+			if (!optarg || !optarg[0]) {
+				ddloge(TAG, "empty vision config path");
 				return EINVAL;
 			}
+			*vconf_path_out = optarg;
+			break;
+		case 'j':
+			conf->nprocs = (uint16_t)parce_int(optarg, 1, max_threads, conf->nprocs);
+			break;
+		case 'i':
+			if (organize_input(optarg, iio_conf) != OK)
+				return EINVAL;
 			break;
 		case 'o':
-			snprintf(iio_conf->output_dir, sizeof(iio_conf->output_dir), "%s", optarg);
+			if (copy_path(iio_conf->output_dir, sizeof(iio_conf->output_dir), optarg, "output_dir") != OK)
+				return EINVAL;
 			break;
 		case 'd':
-			iio_conf->dim_coef = parce_int(optarg, 0, MAX_DIM_COEF, DIM_COEF_DEFAULT);
+			iio_conf->dim_coef = (uint8_t)parce_int(optarg, 0, MAX_DIM_COEF, DIM_COEF_DEFAULT);
 			break;
 		case 'h':
 			print_help();
+			free_conf(conf);
 			exit(0);
 		case OPT_OUTPUT_VIDEO:
-			snprintf(iio_conf->output_video_path, sizeof(iio_conf->output_video_path), "%s", optarg);
+			if (copy_path(iio_conf->output_video_path, sizeof(iio_conf->output_video_path), optarg, "output_video") != OK)
+				return EINVAL;
 			break;
 		case OPT_DBG_LVL:
-			conf->dbg_lvl = parce_int(optarg, 0, UINT8_MAX, 0);
-			dbg_lvl_explicitly_set = true;
+			conf->dbg_lvl = (uint8_t)parce_int(optarg, 0, UINT8_MAX, 0);
 			break;
 		case ':':
-			ddloge(TAG, "option -%c needs a value\n", optopt);
-			break;
+			if (optopt)
+				ddloge(TAG, "option -%c requires a value", optopt);
+			else
+				ddloge(TAG, "option \"%s\" requires a value", argv[optind - 1]);
+			return EINVAL;
 		case '?':
-			ddloge(TAG, "unknown option -%c", optopt);
-			break;
+			if (optopt)
+				ddloge(TAG, "unknown option -%c", optopt);
+			else
+				ddloge(TAG, "unknown option \"%s\"", argv[optind - 1]);
+			return EINVAL;
 		default:
-			ddlogw(TAG, "case default, impossible, mb excessive letter in shortopts[]");
+			ddlogw(TAG, "unexpected getopt code %d", opt);
+			return EINVAL;
 		}
 	}
 	return OK;
 }
 
-
-void free_conf(
-	main_conf_t *conf
-) {
-	if (!conf) return;
-	if (conf->img_io_conf) {
-		free(conf->img_io_conf);
-		conf->img_io_conf = NULL;
-	}
-	if (conf->vision_conf) {
-		free(conf->vision_conf);
-		conf->vision_conf = NULL;
-	}
+void free_conf(main_conf_t *conf) {
+	if (!conf)
+		return;
+	free(conf->img_io_conf);
+	conf->img_io_conf = NULL;
+	free(conf->vision_conf);
+	conf->vision_conf = NULL;
 }
 
-
 static inline void print_info(const main_conf_t *conf) {
-	printf("pretending on %d threads, but found no use for them yet"
+	printf("pretending on %u threads, but found no use for them yet"
 #ifdef USE_SIMD
 		", available instructions:"
 	#if defined(__ARM_NEON) || defined(__ARM_NEON__)
@@ -438,78 +506,44 @@ static inline void print_info(const main_conf_t *conf) {
 		"\n\t__AARCH64_SIMD__ (no use)"
 	#endif
 	#ifdef __AVX2__
-		"\n\tSIMD_AVX2 SIMD_SSE2 (not suppported)"
+		"\n\t__AVX2__ (not supported)"
+	#elif defined(__SSE4_1__) || defined(__SSE2__)
+		"\n\tSSE (not supported)"
 	#endif
-	#ifdef SIMD_SSE2
-		"\n\tSIMD_SSE2 (not supported)"
-	#endif
-	#if (!__ARM_NEON && !SIMD_AARCH64 && !__AVX2__ && !SIMD_SSE2)
-		"none"
+	#if !defined(__ARM_NEON) && !defined(__ARM_NEON__) && !defined(__AARCH64_SIMD__) && !defined(__AVX2__) && !defined(__SSE4_1__) && !defined(__SSE2__)
+		" none"
 	#endif
 #endif
-	"\n", conf->nprocs);
+		"\n", conf->nprocs);
 
 	if (conf->dbg_lvl >= 2)
 		print_vconf(conf->vision_conf);
 }
 
-
-static void update_vision_distance_confs(main_conf_t *conf) {
-	assert(conf && conf->img_io_conf && conf->vision_conf);
-	img_io_conf_t *iio_conf = (img_io_conf_t *)conf->img_io_conf;
-	vision_conf_t *vconf = (vision_conf_t *)conf->vision_conf;
-
-	if (iio_conf->img_diagonal > 0) {
-		vconf->dbscan_conf.max_distance = (uint16_t)round((double)iio_conf->img_diagonal * (double)dbscan_max_distance_diagonal_percent / 100.0);
-		if (vconf->dbscan_conf.max_distance == 0)
-			vconf->dbscan_conf.max_distance = 1;
-
-		vconf->track_conf.max_distance = (uint16_t)round((double)iio_conf->img_diagonal * (double)track_max_distance_diagonal_percent / 100.0);
-		if (vconf->track_conf.max_distance == 0)
-			vconf->track_conf.max_distance = 1;
-	}
-}
-
-
-errno_t parse_conf(
-	int argc, char **argv,
-	main_conf_t *conf
-) {
-	if (argc < 2) {
+errno_t parse_conf(int argc, char **argv, main_conf_t *conf) {
+	if (!conf || argc < 2 || !argv) {
 		print_help();
 		return EINVAL;
 	}
 
-	for (int i = 1; i < argc; i++) {
-		if (strcmp(argv[i], "-h") == 0 || strcmp(argv[i], "--help") == 0) {
-			print_help();
-			exit(0);
-		}
-	}
+	errno_t err = init_default_conf(conf);
+	if (err != OK)
+		return err;
 
-	init_default_conf(conf);
 	img_io_conf_t *iio_conf = conf->img_io_conf;
 	vision_conf_t *vconf = conf->vision_conf;
 
-	const char *config_file = find_config_file_arg(argc, argv);
-	if (config_file && access(config_file, F_OK) == 0) {
-		if (parse_toml_config(config_file, conf) != OK)
-			return EINVAL;
-	} else if (config_file && strcmp(config_file, CONFIG_PATH_DEFAULT) != 0) {
-		ddloge(TAG, "specified config file \"%s\" not found", config_file);
-		return EINVAL;
-	}
-
-	if (apply_opts(conf, argc, argv))
+	const char *vconf_path = NULL;
+	if (apply_opts(conf, argc, argv, &vconf_path) != OK)
 		return EINVAL;
 
 	int leftovers = argc - optind;
 	if (leftovers > 1 || (leftovers == 1 && iio_conf->io_mode != not_selected)) {
-		ddloge(TAG, "too many unknown args");
+		ddloge(TAG, "too many positional arguments");
 		print_help();
 		return EINVAL;
 	}
-	if (leftovers == 1 && organize_input(argv[optind], conf) != OK)
+	if (leftovers == 1 && organize_input(argv[optind], iio_conf) != OK)
 		return EINVAL;
 
 	if (iio_conf->io_mode == not_selected) {
@@ -517,13 +551,25 @@ errno_t parse_conf(
 		return EINVAL;
 	}
 
-	calculate_img_diagonal(iio_conf, &vconf->frame_size);
-	update_vision_distance_confs(conf);
+	if (iio_conf->io_mode == single_img_file)
+		conf->dbg_lvl = 2;
+
+	if (calculate_img_diagonal(iio_conf, &vconf->frame_size) != OK) {
+		ddloge(TAG, "failed to read image dimensions from input");
+		return EINVAL;
+	}
+
+	if (load_vconf(vconf_path, vconf, iio_conf->img_diagonal) != OK)
+		return EINVAL;
 
 	print_info(conf);
 
 	if (organize_img_output(iio_conf->output_dir) != OK) {
-		ddloge(TAG, "failed for %s", iio_conf->output_dir);
+		ddloge(TAG, "failed to prepare output directory \"%s\"", iio_conf->output_dir);
+		return EINVAL;
+	}
+	if (iio_conf->io_mode == input_img_dir && ensure_parent_dir(iio_conf->output_video_path) != OK) {
+		ddloge(TAG, "failed to prepare parent directory for \"%s\"", iio_conf->output_video_path);
 		return EINVAL;
 	}
 

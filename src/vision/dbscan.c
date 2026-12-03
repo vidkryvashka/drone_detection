@@ -429,7 +429,7 @@ static clusters_context_t dbscan_core(
 		// Call core recursively on the centers vector. min_clusters_count_merge = 0 prevents infinite recursion
 		clusters_context_t merged_cctx = dbscan_core(cctx.centers, vconf, dbg_lvl, 0);
 
-		// Restore original config
+		// Restore original dbscan_conf
 		vconf->dbscan_conf = orig_dconf;
 
 		vector_destroy(cctx.centers);

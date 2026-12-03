@@ -12,7 +12,7 @@ mkdir -p $INTERMEDIATE_OUTPUT_DIR
 
 DBG_LVL=${3:-0}
 
-./bin/program -c config.toml                                       \
+./bin/program -c vconf.toml                                       \
               -i "$INPUT"                                          \
               -o "$INTERMEDIATE_OUTPUT_DIR"                        \
               -d 0                                                 \

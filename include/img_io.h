@@ -22,7 +22,7 @@ typedef struct {
 
 
 /**
- * @brief load image and write its sise to global config
+ * @brief load image and write its sise to global conf
  */
 image_t* image_load(
 	const char *input_filepath,

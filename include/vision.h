@@ -43,7 +43,7 @@ typedef struct {
 #define TRACK_MAX_DISTANCE_DIAGONAL_PERCENT_DEFAULT			1.8f
 #define TRACK_MAX_MISSED_DEFAULT							5
 #define TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT			8
-#define TRACK_CONFIDENCE_HARDNESS_DEFAULT					1.0f
+#define TRACK_CONFIDENCE_HARDNESS_DEFAULT					0.2f
 
 /**
  * @brief Keypoints search algorithm, took from habr and modified types
