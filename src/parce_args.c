@@ -222,6 +222,7 @@ static errno_t init_default_conf(main_conf_t *conf) {
 			.deviation_squared_threshold = TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT,
 			.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT,
 			.confidence_hardness = TRACK_CONFIDENCE_HARDNESS_DEFAULT,
+			.reactivity_threshold = TRACK_REACTIVITY_THRESHOLD_DEFAULT,
 		},
 	};
 
@@ -264,7 +265,8 @@ track_max_distance %u\n\
 track_max_missed %u\n\
 track_deviation_squared_threshold %u\n\
 track_prediction_steps %u\n\
-track_confidence_hardness %.2f",
+track_confidence_hardness %.2f\n\
+track_reactivity_threshold %u",
 		vconf->fast9_threshold,
 		vconf->dbscan_conf.max_distance,
 		vconf->dbscan_conf.min_cluster_size,
@@ -274,7 +276,8 @@ track_confidence_hardness %.2f",
 		vconf->track_conf.max_missed,
 		vconf->track_conf.deviation_squared_threshold,
 		vconf->track_conf.prediction_steps,
-		vconf->track_conf.confidence_hardness
+		vconf->track_conf.confidence_hardness,
+		vconf->track_conf.reactivity_threshold
 	);
 }
 
@@ -321,13 +324,14 @@ static void cfg_get_u8_clamped(
 	*dst = (uint8_t)cur;
 }
 
-static errno_t cfg_get_f32(
+static errno_t cfg_get_f32_range(
 	toml_datum_t tab,
 	const char *k1,
 	const char *k2,
 	float *dst,
 	float bound0,
 	float bound1,
+	bool inclusive_bounds,
 	float default_val
 ) {
 	toml_datum_t d = cfg_lookup(tab, k1, k2);
@@ -344,13 +348,28 @@ static errno_t cfg_get_f32(
 		*dst = default_val;
 		return UNLUCKY;
 	}
-	if (val <= bound0 || val >= bound1) {
+	bool out_of_range = inclusive_bounds
+		? (val < bound0 || val > bound1)
+		: (val <= bound0 || val >= bound1);
+	if (out_of_range) {
 		ddloge(TAG, "ignoring out of boundry (%f - %f) value for %s", bound0, bound1, k1);
 		*dst = default_val;
 		return UNLUCKY;
 	}
 	*dst = (float)val;
 	return OK;
+}
+
+static errno_t cfg_get_f32(
+	toml_datum_t tab,
+	const char *k1,
+	const char *k2,
+	float *dst,
+	float bound0,
+	float bound1,
+	float default_val
+) {
+	return cfg_get_f32_range(tab, k1, k2, dst, bound0, bound1, false, default_val);
 }
 
 static inline uint16_t diag_pct_to_px(uint16_t img_diagonal, float pct) {
@@ -406,7 +425,8 @@ static errno_t load_vconf(
 		cfg_get_u16_clamped(t, "track.max_missed", "track_max_missed", 0, UINT16_MAX, &vconf->track_conf.max_missed);
 		cfg_get_u16_clamped(t, "track.deviation_squared_threshold", "track_deviation_squared_threshold", 0, UINT16_MAX, &vconf->track_conf.deviation_squared_threshold);
 		cfg_get_u8_clamped(t, "track.prediction_steps", "track_prediction_steps", 0, TRACK_PREDICTION_STEPS_MAX, &vconf->track_conf.prediction_steps);
-		cfg_get_f32(t, "track.confidence_hardness", "track_confidence_hardness", &vconf->track_conf.confidence_hardness, 0.0f, 100.0f, TRACK_CONFIDENCE_HARDNESS_DEFAULT);
+		cfg_get_f32_range(t, "track.confidence_hardness", "track_confidence_hardness", &vconf->track_conf.confidence_hardness, 0.0f, 100.0f, true, TRACK_CONFIDENCE_HARDNESS_DEFAULT);
+		cfg_get_u8_clamped(t, "track.reactivity_threshold", "track_reactivity_threshold", 0, UINT8_MAX, &vconf->track_conf.reactivity_threshold);
 
 		toml_free(result);
 		ddlogi(TAG, "loaded vision config from \"%s\"", filepath);

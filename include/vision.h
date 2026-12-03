@@ -21,6 +21,7 @@ typedef struct {
 	uint16_t deviation_squared_threshold;
 	uint8_t prediction_steps;				// number of future frames to predict trajectory curve (e.g. 3-5)
 	float confidence_hardness;				// >= 0.0: 0 disables confidence gating/lock, 1.0 default, >1.0 stricter lock
+	uint8_t reactivity_threshold;			// [0..255]: 0 reacts to any movement, higher requires stronger standout motion to draw prediction
 } track_conf_t;
 
 typedef struct {
@@ -44,6 +45,7 @@ typedef struct {
 #define TRACK_MAX_MISSED_DEFAULT							5
 #define TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT			8
 #define TRACK_CONFIDENCE_HARDNESS_DEFAULT					0.2f
+#define TRACK_REACTIVITY_THRESHOLD_DEFAULT					0
 
 /**
  * @brief Keypoints search algorithm, took from habr and modified types
@@ -94,6 +96,7 @@ typedef struct {
 	uint16_t missed_frames;			// How many frames isn't it visible (not to delete immediately)
 	uint16_t deviation_squared;
 	bool is_most_deviated;
+	bool show_prediction;			// Whether target motion stands out enough to draw predicted trajectory
 } track_t;
 
 // The tracker context that lives between process_one_image calls
@@ -103,6 +106,7 @@ typedef struct {
 	uint32_t locked_track_id;		// ID of the currently locked drone target
 	bool has_locked_target;			// whether a locked target (active or coasting ghost) exists
 	float target_confidence;		// confidence [0.0 .. 1.0] of the locked target
+	float target_standout;			// background-relative motion standout score (0..255+ scale) of the selected target
 	kalman_2d_t ghost_kf;			// inertial state of recently lost locked target
 	float ghost_ax;
 	float ghost_ay;

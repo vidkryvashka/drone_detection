@@ -6,6 +6,7 @@ OBJ_DIR = obj
 BIN_DIR = bin
 TARGET = $(BIN_DIR)/program
 TEST_IMG_PATH = assets/mavic_in_bush.jpg
+VCONF_PATH = vision_config.toml
 
 CFLAGS_W = -Wall -Wno-unused-variable -Wno-unused-function -Wno-pointer-arith
 CFLAGS_I = -Iinclude
@@ -67,7 +68,7 @@ run: $(TARGET)
 	./$(TARGET)
 
 test: $(TARGET)
-	./$(TARGET) $(TEST_IMG_PATH) -d 5
+	./$(TARGET) $(TEST_IMG_PATH)
 
 clean:
 	rm -f $(OBJS) $(DEPS)

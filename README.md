@@ -32,6 +32,7 @@ Spatial uniform-grid DBSCAN groups key points into cluster centroids, with optio
 - Robust background-motion compensation separates camera panning from moving targets.
 - 2D constant-velocity Kalman filter with multi-step curved trajectory extrapolation.
 - Kinematic confidence & inertial target lock (`confidence_hardness`) prevents random background noise at the opposite side of the frame from hijacking the locked target.
+- Configurable prediction reactivity (`reactivity_threshold`, `0..255`) controls how strongly the target's motion must stand out from the background before drawing the predicted trajectory.
 
 ## compile
 
@@ -76,6 +77,7 @@ max_missed = 5
 deviation_squared_threshold = 8
 prediction_steps = 5               # 0..10 future frames to extrapolate
 confidence_hardness = 0.1          # >= 0.0: 0 disables confidence lock, 1.0 default, >1.0 stricter
+reactivity_threshold = 10          # 0..255: 0 reacts to any movement, higher requires stronger standout motion for prediction
 ```
 
 ### examples

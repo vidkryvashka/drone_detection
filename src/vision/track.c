@@ -494,6 +494,7 @@ static void match_new_centers(
 			.missed_frames = 0,
 			.deviation_squared = 0,
 			.is_most_deviated = false,
+			.show_prediction = false,
 			.predicted_steps_count = prediction_steps
 		};
 		kalman_2d_init(&new_track.kf, (float)centers[i].x, (float)centers[i].y,
@@ -667,6 +668,7 @@ static void update_track_confidences(
 	for (size_t i = 0; i < n; i++) {
 		track_t *trk = &tracks[i];
 		trk->is_most_deviated = false;
+		trk->show_prediction = false;
 
 		float rel_vx = trk->kf.kf_x.v - global_vx;
 		float rel_vy = trk->kf.kf_y.v - global_vy;
@@ -736,6 +738,97 @@ static void update_track_confidences(
 }
 
 
+static float compute_motion_standout(
+	const tracker_context_t *tracker,
+	const int target_idx,
+	const float global_vx,
+	const float global_vy
+) {
+	const size_t n = tracker->active_tracks->size;
+	const track_t *tracks = (const track_t *)tracker->active_tracks->data;
+	const track_t *target = &tracks[target_idx];
+
+	float rel_vx = target->kf.kf_x.v - global_vx;
+	float rel_vy = target->kf.kf_y.v - global_vy;
+	float target_speed = hypotf(rel_vx, rel_vy);
+
+	float bg_stack[TRACK_STACK_CAP];
+	float *bg_buf = bg_stack;
+	if (n > TRACK_STACK_CAP) {
+		bg_buf = (float *)malloc(n * sizeof(float));
+		if (!bg_buf)
+			return 10.0f * target_speed;
+	}
+
+	size_t bg_count = 0;
+	for (size_t i = 0; i < n; i++) {
+		if ((int)i == target_idx)
+			continue;
+		const track_t *trk = &tracks[i];
+		if (trk->age >= 2 && trk->missed_frames == 0) {
+			float dvx = trk->kf.kf_x.v - global_vx;
+			float dvy = trk->kf.kf_y.v - global_vy;
+			bg_buf[bg_count++] = hypotf(dvx, dvy);
+		}
+	}
+
+	float bg_spread = 0.0f;
+	if (bg_count > 0) {
+		for (size_t i = 1; i < bg_count; i++) {
+			float key = bg_buf[i];
+			size_t j = i;
+			while (j > 0 && bg_buf[j - 1] > key) {
+				bg_buf[j] = bg_buf[j - 1];
+				j--;
+			}
+			bg_buf[j] = key;
+		}
+		size_t q3_idx = (3 * (bg_count - 1)) / 4;
+		bg_spread = bg_buf[q3_idx];
+	}
+
+	if (n > TRACK_STACK_CAP)
+		free(bg_buf);
+
+	// Target background-relative speed normalized by pixel noise floor + background motion spread,
+	// scaled by 10 to map directly onto the uint8_t [0..255] reactivity_threshold range (10 == 1.0x)
+	return 10.0f * (target_speed / (1.0f + bg_spread));
+}
+
+
+static void apply_target_prediction(
+	tracker_context_t *tracker,
+	const int target_idx,
+	const float global_vx,
+	const float global_vy,
+	const vision_conf_t *vconf,
+	pixel_coord_t *aim
+) {
+	track_t *tracks = (track_t *)tracker->active_tracks->data;
+	track_t *trk = &tracks[target_idx];
+
+	float standout = compute_motion_standout(tracker, target_idx, global_vx, global_vy);
+	uint8_t react_thresh = vconf->track_conf.reactivity_threshold;
+	bool show_pred = (react_thresh == 0) || (standout >= (float)react_thresh);
+
+	trk->is_most_deviated = true;
+	trk->show_prediction = show_pred;
+
+	tracker->drone_detected = true;
+	tracker->target_confidence = trk->confidence;
+	tracker->target_standout = standout;
+
+	if (show_pred) {
+		tracker->drone_predicted = trk->predicted_next;
+		tracker->drone_predicted_steps_count = trk->predicted_steps_count;
+		for (uint8_t s = 0; s < trk->predicted_steps_count && s < TRACK_PREDICTION_STEPS_MAX; s++) {
+			tracker->drone_predicted_steps[s] = trk->predicted_steps[s];
+		}
+	}
+	*aim = trk->current;
+}
+
+
 static void detect_anomalous_track(
 	tracker_context_t *tracker,
 	const vision_conf_t *vconf,
@@ -786,16 +879,7 @@ static void detect_anomalous_track(
 
 		int target_idx = (best_strict_idx != -1) ? best_strict_idx : best_fallback_idx;
 		if (target_idx != -1) {
-			track_t *trk = &tracks[target_idx];
-			trk->is_most_deviated = true;
-			tracker->drone_detected = true;
-			tracker->target_confidence = trk->confidence;
-			tracker->drone_predicted = trk->predicted_next;
-			tracker->drone_predicted_steps_count = trk->predicted_steps_count;
-			for (uint8_t s = 0; s < trk->predicted_steps_count && s < TRACK_PREDICTION_STEPS_MAX; s++) {
-				tracker->drone_predicted_steps[s] = trk->predicted_steps[s];
-			}
-			*aim = trk->current;
+			apply_target_prediction(tracker, target_idx, global_vx, global_vy, vconf, aim);
 		}
 		return;
 	}
@@ -970,20 +1054,10 @@ static void detect_anomalous_track(
 
 	if (target_idx != -1) {
 		track_t *trk = &tracks[target_idx];
-		trk->is_most_deviated = true;
-
 		tracker->locked_track_id = trk->id;
 		tracker->has_locked_target = true;
-		tracker->target_confidence = trk->confidence;
 		tracker->ghost_missed_frames = 0;
-
-		tracker->drone_detected = true;
-		tracker->drone_predicted = trk->predicted_next;
-		tracker->drone_predicted_steps_count = trk->predicted_steps_count;
-		for (uint8_t s = 0; s < trk->predicted_steps_count && s < TRACK_PREDICTION_STEPS_MAX; s++) {
-			tracker->drone_predicted_steps[s] = trk->predicted_steps[s];
-		}
-		*aim = trk->current;
+		apply_target_prediction(tracker, target_idx, global_vx, global_vy, vconf, aim);
 	} else if (locked_idx != -1) {
 		// Locked track dropped below keep threshold and no challenger replaced it
 		tracker->has_locked_target = false;
@@ -1005,6 +1079,7 @@ pixel_coord_t update_tracker(
 	const confidence_params_t cp = build_confidence_params(vconf->track_conf.confidence_hardness);
 
 	tracker->drone_detected = false;
+	tracker->target_standout = 0.0f;
 	tracker->drone_predicted = (pixel_coord_t){0, 0};
 	tracker->drone_predicted_steps_count = 0;
 	memset(tracker->drone_predicted_steps, 0, sizeof(tracker->drone_predicted_steps));
@@ -1049,8 +1124,8 @@ pixel_coord_t update_tracker(
 	detect_anomalous_track(tracker, vconf, &cp, &aim);
 
 	if (dbg_lvl)
-		printf(" got tracks ntid %u, conf %.2f, aim: x %d y %d, pred(1..%d): x %d y %d",
-			tracker->next_track_id, tracker->target_confidence, aim.x, aim.y,
+		printf(" got tracks ntid %u, conf %.2f, standout %.1f, aim: x %d y %d, pred(1..%d): x %d y %d",
+			tracker->next_track_id, tracker->target_confidence, tracker->target_standout, aim.x, aim.y,
 			tracker->drone_predicted_steps_count,
 			tracker->drone_predicted.x, tracker->drone_predicted.y);
 
