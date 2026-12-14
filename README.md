@@ -33,6 +33,7 @@ Spatial uniform-grid DBSCAN groups key points into cluster centroids, with optio
 - 2D constant-velocity Kalman filter with multi-step curved trajectory extrapolation.
 - Kinematic confidence & inertial target lock (`confidence_hardness`) prevents random background noise at the opposite side of the frame from hijacking the locked target.
 - Configurable prediction reactivity (`reactivity_threshold`, `0..255`) controls how strongly the target's motion must stand out from the background before drawing the predicted trajectory.
+- Optional keypoint-relative motion mode (`relative_to_keypoints`) computes each cluster center's relative movement against all frame keypoints instead of other cluster centers.
 
 ## compile
 
@@ -78,6 +79,7 @@ deviation_squared_threshold = 8
 prediction_steps = 5               # 0..10 future frames to extrapolate
 confidence_hardness = 0.1          # >= 0.0: 0 disables confidence lock, 1.0 default, >1.0 stricter
 reactivity_threshold = 10          # 0..255: 0 reacts to any movement, higher requires stronger standout motion for prediction
+relative_to_keypoints = false      # true: compute cluster motion relative to all keypoints; false: relative to other cluster centers
 ```
 
 ### examples

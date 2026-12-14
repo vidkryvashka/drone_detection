@@ -6,7 +6,7 @@ OBJ_DIR = obj
 BIN_DIR = bin
 TARGET = $(BIN_DIR)/program
 TEST_IMG_PATH = assets/mavic_in_bush.jpg
-VCONF_PATH = vision_config.toml
+VCONF_PATH = vconf.toml
 
 CFLAGS_W = -Wall -Wno-unused-variable -Wno-unused-function -Wno-pointer-arith
 CFLAGS_I = -Iinclude

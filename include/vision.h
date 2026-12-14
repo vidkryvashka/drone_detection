@@ -22,6 +22,7 @@ typedef struct {
 	uint8_t prediction_steps;				// number of future frames to predict trajectory curve (e.g. 3-5)
 	float confidence_hardness;				// >= 0.0: 0 disables confidence gating/lock, 1.0 default, >1.0 stricter lock
 	uint8_t reactivity_threshold;			// [0..255]: 0 reacts to any movement, higher requires stronger standout motion to draw prediction
+	bool relative_to_keypoints;				// true: compute cluster center motion relative to all keypoints; false: relative to other cluster centers
 } track_conf_t;
 
 typedef struct {
@@ -46,6 +47,7 @@ typedef struct {
 #define TRACK_DEVIATION_THRESHOLD_SQUARED_DEFAULT			8
 #define TRACK_CONFIDENCE_HARDNESS_DEFAULT					0.2f
 #define TRACK_REACTIVITY_THRESHOLD_DEFAULT					0
+#define TRACK_RELATIVE_TO_KEYPOINTS_DEFAULT					false
 
 /**
  * @brief Keypoints search algorithm, took from habr and modified types
@@ -102,6 +104,7 @@ typedef struct {
 // The tracker context that lives between process_one_image calls
 typedef struct {
 	vector_t *active_tracks;
+	vector_t *prev_keypoints;		// previous frame keypoints for keypoint-relative motion estimation
 	uint32_t next_track_id;			// counter for issuing new IDs
 	uint32_t locked_track_id;		// ID of the currently locked drone target
 	bool has_locked_target;			// whether a locked target (active or coasting ghost) exists
@@ -121,7 +124,8 @@ typedef struct {
 pixel_coord_t update_tracker(
 	tracker_context_t *tracker,
 	const vector_t *new_centers,
-		const vision_conf_t *vconf,
+	const vector_t *keypoints,
+	const vision_conf_t *vconf,
 	const uint8_t dbg_lvl
 );
 

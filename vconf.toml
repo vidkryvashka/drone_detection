@@ -1,6 +1,6 @@
 # visual config
 
-fast9_threshold = 40				# max 2D distance (img diagonal percent) between points to attribute the point to the cluster
+fast9_threshold = 70				# max 2D distance (img diagonal percent) between points to attribute the point to the cluster
 
 [dbscan]
 max_distance = 3.0 					# max 2D diagonal % distance between points to attribute the point to the cluster
@@ -14,4 +14,5 @@ max_missed = 5						# how many frames to wait before deleting a lost track
 deviation_squared_threshold = 8		# to find point with too deviative trajectory
 prediction_steps = 5				# number of future frames to predict trajectory curve (e.g. 3 - 5)
 confidence_hardness = 0.2			# >= 0.0: 0 disables confidence lock/gating, 1.0 default, >1.0 stricter inertial lock
-reactivity_threshold = 100			# 0..255: 0 reacts to any movement, higher requires stronger standout motion to draw predicted trajectory
+reactivity_threshold = 20			# 0..255: 0 reacts to any movement, higher requires stronger standout motion to draw predicted trajectory
+relative_to_keypoints = true		# true: compute cluster center motion relative to all keypoints; false: relative to other cluster centers

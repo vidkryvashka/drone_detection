@@ -223,6 +223,7 @@ static errno_t init_default_conf(main_conf_t *conf) {
 			.prediction_steps = TRACK_PREDICTION_STEPS_DEFAULT,
 			.confidence_hardness = TRACK_CONFIDENCE_HARDNESS_DEFAULT,
 			.reactivity_threshold = TRACK_REACTIVITY_THRESHOLD_DEFAULT,
+			.relative_to_keypoints = TRACK_RELATIVE_TO_KEYPOINTS_DEFAULT,
 		},
 	};
 
@@ -266,7 +267,8 @@ track_max_missed %u\n\
 track_deviation_squared_threshold %u\n\
 track_prediction_steps %u\n\
 track_confidence_hardness %.2f\n\
-track_reactivity_threshold %u",
+track_reactivity_threshold %u\n\
+track_relative_to_keypoints %s",
 		vconf->fast9_threshold,
 		vconf->dbscan_conf.max_distance,
 		vconf->dbscan_conf.min_cluster_size,
@@ -277,7 +279,8 @@ track_reactivity_threshold %u",
 		vconf->track_conf.deviation_squared_threshold,
 		vconf->track_conf.prediction_steps,
 		vconf->track_conf.confidence_hardness,
-		vconf->track_conf.reactivity_threshold
+		vconf->track_conf.reactivity_threshold,
+		vconf->track_conf.relative_to_keypoints ? "on" : "off"
 	);
 }
 
@@ -427,6 +430,9 @@ static errno_t load_vconf(
 		cfg_get_u8_clamped(t, "track.prediction_steps", "track_prediction_steps", 0, TRACK_PREDICTION_STEPS_MAX, &vconf->track_conf.prediction_steps);
 		cfg_get_f32_range(t, "track.confidence_hardness", "track_confidence_hardness", &vconf->track_conf.confidence_hardness, 0.0f, 100.0f, true, TRACK_CONFIDENCE_HARDNESS_DEFAULT);
 		cfg_get_u8_clamped(t, "track.reactivity_threshold", "track_reactivity_threshold", 0, UINT8_MAX, &vconf->track_conf.reactivity_threshold);
+		d = cfg_lookup(t, "track.relative_to_keypoints", "track_relative_to_keypoints");
+		if (d.type == TOML_BOOLEAN)
+			vconf->track_conf.relative_to_keypoints = d.u.boolean;
 
 		toml_free(result);
 		ddlogi(TAG, "loaded vision config from \"%s\"", filepath);

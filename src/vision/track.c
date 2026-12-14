@@ -10,8 +10,15 @@
 
 #define TAG "track "
 
-#define TRACK_STACK_CAP 256
-#define PAIR_STACK_CAP  512
+#define TRACK_STACK_CAP     256
+#define PAIR_STACK_CAP      512
+#define KP_STACK_PTS_CAP    2048
+#define KP_STACK_CELLS_CAP  4096
+#define KP_MAX_GRID_CELLS   65536
+#define KP_GRID_MIN_PTS     32
+#define KP_VOTE_MAX_BIN_R   24
+#define KP_VOTE_MAX_DIM     (2 * KP_VOTE_MAX_BIN_R + 1)
+#define KP_VOTE_MAX_SAMPLES 512
 
 // Confidence & inertial lock tuning constants
 #define CONF_EVIDENCE_MIN           0.16f
@@ -134,6 +141,35 @@ static void sort_match_pairs(
 }
 
 
+static int compare_floats(const void *a, const void *b) {
+	float fa = *(const float *)a;
+	float fb = *(const float *)b;
+	return (fa > fb) - (fa < fb);
+}
+
+
+static void sort_floats(
+	float *vals,
+	size_t n
+) {
+	if (n <= 1)
+		return;
+	if (n <= 32) {
+		for (size_t i = 1; i < n; i++) {
+			float key = vals[i];
+			size_t j = i;
+			while (j > 0 && vals[j - 1] > key) {
+				vals[j] = vals[j - 1];
+				j--;
+			}
+			vals[j] = key;
+		}
+	} else {
+		qsort(vals, n, sizeof(float), compare_floats);
+	}
+}
+
+
 static float compute_median(
 	float *vals,
 	size_t n
@@ -143,16 +179,7 @@ static float compute_median(
 	if (n == 1)
 		return vals[0];
 
-	// Insertion sort: active track counts are small (typically < 64)
-	for (size_t i = 1; i < n; i++) {
-		float key = vals[i];
-		size_t j = i;
-		while (j > 0 && vals[j - 1] > key) {
-			vals[j] = vals[j - 1];
-			j--;
-		}
-		vals[j] = key;
-	}
+	sort_floats(vals, n);
 	if (n & 1)
 		return vals[n >> 1];
 	return 0.5f * (vals[(n >> 1) - 1] + vals[n >> 1]);
@@ -649,6 +676,476 @@ static void estimate_background_velocity(
 }
 
 
+typedef struct {
+	int32_t min_x;
+	int32_t max_x;
+	int32_t min_y;
+	int32_t max_y;
+	uint32_t cell_size;
+	uint32_t grid_w;
+	uint32_t grid_h;
+	const uint32_t *cell_offsets;
+	const uint32_t *sorted_indices;
+	bool enabled;
+} kp_grid_t;
+
+
+static inline bool kp_grid_query_bounds(
+	const kp_grid_t *grid,
+	const int32_t cx,
+	const int32_t cy,
+	const int32_t radius,
+	uint32_t *x0,
+	uint32_t *x1,
+	uint32_t *y0,
+	uint32_t *y1
+) {
+	int32_t q_min_x = cx - radius;
+	int32_t q_max_x = cx + radius;
+	int32_t q_min_y = cy - radius;
+	int32_t q_max_y = cy + radius;
+
+	if (q_max_x < grid->min_x || q_min_x > grid->max_x ||
+	    q_max_y < grid->min_y || q_min_y > grid->max_y)
+		return false;
+
+	if (q_min_x < grid->min_x) q_min_x = grid->min_x;
+	if (q_max_x > grid->max_x) q_max_x = grid->max_x;
+	if (q_min_y < grid->min_y) q_min_y = grid->min_y;
+	if (q_max_y > grid->max_y) q_max_y = grid->max_y;
+
+	*x0 = (uint32_t)(q_min_x - grid->min_x) / grid->cell_size;
+	*x1 = (uint32_t)(q_max_x - grid->min_x) / grid->cell_size;
+	*y0 = (uint32_t)(q_min_y - grid->min_y) / grid->cell_size;
+	*y1 = (uint32_t)(q_max_y - grid->min_y) / grid->cell_size;
+
+	if (*x1 >= grid->grid_w) *x1 = grid->grid_w - 1;
+	if (*y1 >= grid->grid_h) *y1 = grid->grid_h - 1;
+	return true;
+}
+
+
+static bool estimate_keypoint_background_motion(
+	const tracker_context_t *tracker,
+	const vector_t *curr_keypoints,
+	const vision_conf_t *vconf,
+	float *out_vx,
+	float *out_vy,
+	float *out_bg_spread
+) {
+	*out_vx = 0.0f;
+	*out_vy = 0.0f;
+	*out_bg_spread = 0.0f;
+
+	if (!tracker || !tracker->prev_keypoints || tracker->prev_keypoints->size < 2 ||
+	    !curr_keypoints || curr_keypoints->size < 2)
+		return false;
+
+	const pixel_coord_t *prev_pts = (const pixel_coord_t *)tracker->prev_keypoints->data;
+	const size_t prev_n = tracker->prev_keypoints->size;
+	const pixel_coord_t *curr_pts = (const pixel_coord_t *)curr_keypoints->data;
+	const size_t curr_n = curr_keypoints->size;
+
+	const int32_t max_dist = (int32_t)(vconf->track_conf.max_distance > 0 ? vconf->track_conf.max_distance : 1);
+	const int32_t max_dist_sq = max_dist * max_dist;
+
+	// Optional exclusion zone around locked target's previous position so a close-up drone
+	// with many keypoints cannot dominate the background motion estimate
+	bool use_lock_excl = false;
+	int32_t lock_x = 0, lock_y = 0;
+	int32_t excl_r_sq = 0;
+	if (tracker->has_locked_target && tracker->target_confidence >= CONF_PRIORITY_MATCH) {
+		const track_t *tracks = (const track_t *)tracker->active_tracks->data;
+		const size_t n_tracks = tracker->active_tracks->size;
+		for (size_t t = 0; t < n_tracks; t++) {
+			if (tracks[t].id == tracker->locked_track_id) {
+				pixel_coord_t ref_pt = (tracks[t].missed_frames == 0) ? tracks[t].previous : tracks[t].current;
+				lock_x = (int32_t)ref_pt.x;
+				lock_y = (int32_t)ref_pt.y;
+				int32_t db_r = (int32_t)vconf->dbscan_conf.max_distance * 2;
+				int32_t excl_r = (db_r > max_dist) ? db_r : max_dist;
+				excl_r_sq = excl_r * excl_r;
+
+				size_t outside = 0;
+				for (size_t i = 0; i < prev_n; i++) {
+					int32_t dx = (int32_t)prev_pts[i].x - lock_x;
+					int32_t dy = (int32_t)prev_pts[i].y - lock_y;
+					if (dx * dx + dy * dy > excl_r_sq) {
+						outside++;
+						if (outside >= 2) {
+							use_lock_excl = true;
+							break;
+						}
+					}
+				}
+				break;
+			}
+		}
+	}
+
+	// Build uniform spatial grid over current-frame keypoints for O(N) neighbor lookup
+	uint32_t offsets_stack[KP_STACK_CELLS_CAP + 1];
+	uint32_t cursor_stack[KP_STACK_CELLS_CAP];
+	uint32_t sorted_stack[KP_STACK_PTS_CAP];
+	uint32_t *cell_offsets = NULL;
+	uint32_t *cell_cursor = NULL;
+	uint32_t *sorted_indices = NULL;
+
+	int32_t curr_best_dist_stack[KP_STACK_PTS_CAP];
+	int32_t curr_best_prev_stack[KP_STACK_PTS_CAP];
+	int32_t *curr_best_dist = NULL;
+	int32_t *curr_best_prev = NULL;
+
+	float vx_stack[KP_STACK_PTS_CAP];
+	float vy_stack[KP_STACK_PTS_CAP];
+	float tmp_stack[KP_STACK_PTS_CAP];
+	float *vx_buf = NULL;
+	float *vy_buf = NULL;
+	float *tmp_buf = NULL;
+
+	bool success = false;
+	kp_grid_t grid = {.enabled = false};
+
+	if (curr_n >= KP_GRID_MIN_PTS) {
+		int32_t min_x = (int32_t)curr_pts[0].x, max_x = min_x;
+		int32_t min_y = (int32_t)curr_pts[0].y, max_y = min_y;
+		for (size_t k = 1; k < curr_n; k++) {
+			int32_t x = (int32_t)curr_pts[k].x;
+			int32_t y = (int32_t)curr_pts[k].y;
+			if (x < min_x) min_x = x;
+			else if (x > max_x) max_x = x;
+			if (y < min_y) min_y = y;
+			else if (y > max_y) max_y = y;
+		}
+
+		uint32_t cell_size = (uint32_t)max_dist;
+		uint32_t grid_w = ((uint32_t)(max_x - min_x) / cell_size) + 1;
+		uint32_t grid_h = ((uint32_t)(max_y - min_y) / cell_size) + 1;
+		uint64_t total_cells = (uint64_t)grid_w * (uint64_t)grid_h;
+
+		if (total_cells <= KP_MAX_GRID_CELLS) {
+			uint32_t num_cells = (uint32_t)total_cells;
+			cell_offsets = (num_cells <= KP_STACK_CELLS_CAP)
+				? offsets_stack
+				: (uint32_t *)malloc((num_cells + 1) * sizeof(uint32_t));
+			cell_cursor = (num_cells <= KP_STACK_CELLS_CAP)
+				? cursor_stack
+				: (uint32_t *)malloc(num_cells * sizeof(uint32_t));
+			sorted_indices = (curr_n <= KP_STACK_PTS_CAP)
+				? sorted_stack
+				: (uint32_t *)malloc(curr_n * sizeof(uint32_t));
+
+			if (cell_offsets && cell_cursor && sorted_indices) {
+				memset(cell_offsets, 0, (num_cells + 1) * sizeof(uint32_t));
+				for (size_t k = 0; k < curr_n; k++) {
+					uint32_t cx = (uint32_t)((int32_t)curr_pts[k].x - min_x) / cell_size;
+					uint32_t cy = (uint32_t)((int32_t)curr_pts[k].y - min_y) / cell_size;
+					cell_offsets[cy * grid_w + cx + 1]++;
+				}
+				for (uint32_t c = 1; c <= num_cells; c++) {
+					cell_offsets[c] += cell_offsets[c - 1];
+				}
+				memcpy(cell_cursor, cell_offsets, num_cells * sizeof(uint32_t));
+				for (size_t k = 0; k < curr_n; k++) {
+					uint32_t cx = (uint32_t)((int32_t)curr_pts[k].x - min_x) / cell_size;
+					uint32_t cy = (uint32_t)((int32_t)curr_pts[k].y - min_y) / cell_size;
+					sorted_indices[cell_cursor[cy * grid_w + cx]++] = (uint32_t)k;
+				}
+				grid = (kp_grid_t){
+					.min_x = min_x,
+					.max_x = max_x,
+					.min_y = min_y,
+					.max_y = max_y,
+					.cell_size = cell_size,
+					.grid_w = grid_w,
+					.grid_h = grid_h,
+					.cell_offsets = cell_offsets,
+					.sorted_indices = sorted_indices,
+					.enabled = true
+				};
+			}
+		}
+	}
+
+	// --- STAGE 1: Coarse 2D displacement vote (prevents dense-texture aliasing during camera pan) ---
+	const int32_t bin_step = (max_dist > KP_VOTE_MAX_BIN_R)
+		? ((max_dist + KP_VOTE_MAX_BIN_R - 1) / KP_VOTE_MAX_BIN_R)
+		: 1;
+	const int32_t bin_r = (max_dist + bin_step - 1) / bin_step;
+	const int32_t grid_dim = 2 * bin_r + 1;
+	uint16_t votes[KP_VOTE_MAX_DIM * KP_VOTE_MAX_DIM];
+	memset(votes, 0, (size_t)grid_dim * (size_t)grid_dim * sizeof(uint16_t));
+
+	const size_t vote_stride = (prev_n > KP_VOTE_MAX_SAMPLES) ? (prev_n / KP_VOTE_MAX_SAMPLES) : 1;
+	for (size_t i = 0; i < prev_n; i += vote_stride) {
+		int32_t px = (int32_t)prev_pts[i].x;
+		int32_t py = (int32_t)prev_pts[i].y;
+		if (use_lock_excl) {
+			int32_t ldx = px - lock_x;
+			int32_t ldy = py - lock_y;
+			if (ldx * ldx + ldy * ldy <= excl_r_sq)
+				continue;
+		}
+
+		if (grid.enabled) {
+			uint32_t x0, x1, y0, y1;
+			if (!kp_grid_query_bounds(&grid, px, py, max_dist, &x0, &x1, &y0, &y1))
+				continue;
+			for (uint32_t ny = y0; ny <= y1; ny++) {
+				uint32_t row_base = ny * grid.grid_w;
+				for (uint32_t nx = x0; nx <= x1; nx++) {
+					uint32_t cell = row_base + nx;
+					uint32_t start = grid.cell_offsets[cell];
+					uint32_t end = grid.cell_offsets[cell + 1];
+					for (uint32_t s = start; s < end; s++) {
+						uint32_t k = grid.sorted_indices[s];
+						int32_t dx = (int32_t)curr_pts[k].x - px;
+						int32_t dy = (int32_t)curr_pts[k].y - py;
+						if (dx * dx + dy * dy <= max_dist_sq) {
+							int32_t qx = (dx >= 0) ? ((dx + bin_step / 2) / bin_step) : -((-dx + bin_step / 2) / bin_step);
+							int32_t qy = (dy >= 0) ? ((dy + bin_step / 2) / bin_step) : -((-dy + bin_step / 2) / bin_step);
+							if (qx < -bin_r) qx = -bin_r;
+							else if (qx > bin_r) qx = bin_r;
+							if (qy < -bin_r) qy = -bin_r;
+							else if (qy > bin_r) qy = bin_r;
+							size_t v_idx = (size_t)(qy + bin_r) * (size_t)grid_dim + (size_t)(qx + bin_r);
+							if (votes[v_idx] < UINT16_MAX)
+								votes[v_idx]++;
+						}
+					}
+				}
+			}
+		} else {
+			for (size_t k = 0; k < curr_n; k++) {
+				int32_t dx = (int32_t)curr_pts[k].x - px;
+				int32_t dy = (int32_t)curr_pts[k].y - py;
+				if (dx * dx + dy * dy <= max_dist_sq) {
+					int32_t qx = (dx >= 0) ? ((dx + bin_step / 2) / bin_step) : -((-dx + bin_step / 2) / bin_step);
+					int32_t qy = (dy >= 0) ? ((dy + bin_step / 2) / bin_step) : -((-dy + bin_step / 2) / bin_step);
+					if (qx < -bin_r) qx = -bin_r;
+					else if (qx > bin_r) qx = bin_r;
+					if (qy < -bin_r) qy = -bin_r;
+					else if (qy > bin_r) qy = bin_r;
+					size_t v_idx = (size_t)(qy + bin_r) * (size_t)grid_dim + (size_t)(qx + bin_r);
+					if (votes[v_idx] < UINT16_MAX)
+						votes[v_idx]++;
+				}
+			}
+		}
+	}
+
+	uint32_t best_sum = 0;
+	int32_t best_qx = 0, best_qy = 0;
+	int32_t best_q_dist_sq = INT32_MAX;
+	for (int32_t by = 0; by < grid_dim; by++) {
+		int32_t ny0 = (by > 0) ? (by - 1) : 0;
+		int32_t ny1 = (by + 1 < grid_dim) ? (by + 1) : (grid_dim - 1);
+		for (int32_t bx = 0; bx < grid_dim; bx++) {
+			int32_t nx0 = (bx > 0) ? (bx - 1) : 0;
+			int32_t nx1 = (bx + 1 < grid_dim) ? (bx + 1) : (grid_dim - 1);
+			uint32_t sum = 0;
+			for (int32_t ny = ny0; ny <= ny1; ny++) {
+				size_t row = (size_t)ny * (size_t)grid_dim;
+				for (int32_t nx = nx0; nx <= nx1; nx++) {
+					sum += votes[row + (size_t)nx];
+				}
+			}
+			if (sum == 0)
+				continue;
+			int32_t qx = bx - bin_r;
+			int32_t qy = by - bin_r;
+			int32_t q_dist_sq = qx * qx + qy * qy;
+			if (sum > best_sum || (sum == best_sum && q_dist_sq < best_q_dist_sq)) {
+				best_sum = sum;
+				best_qx = qx;
+				best_qy = qy;
+				best_q_dist_sq = q_dist_sq;
+			}
+		}
+	}
+
+	if (best_sum == 0)
+		goto cleanup;
+
+	const int32_t prior_dx = best_qx * bin_step;
+	const int32_t prior_dy = best_qy * bin_step;
+	int32_t match_r = bin_step * 3 + 4;
+	if (max_dist / 2 > match_r)
+		match_r = max_dist / 2;
+	if (match_r < 6)
+		match_r = 6;
+	if (match_r > max_dist)
+		match_r = max_dist;
+	const int32_t match_r_sq = match_r * match_r;
+
+	// --- STAGE 2: One-to-one keypoint correspondence around coarse displacement prior ---
+	curr_best_dist = (curr_n <= KP_STACK_PTS_CAP)
+		? curr_best_dist_stack
+		: (int32_t *)malloc(curr_n * sizeof(int32_t));
+	curr_best_prev = (curr_n <= KP_STACK_PTS_CAP)
+		? curr_best_prev_stack
+		: (int32_t *)malloc(curr_n * sizeof(int32_t));
+	if (!curr_best_dist || !curr_best_prev)
+		goto cleanup;
+
+	for (size_t k = 0; k < curr_n; k++) {
+		curr_best_dist[k] = INT32_MAX;
+		curr_best_prev[k] = -1;
+	}
+
+	for (size_t i = 0; i < prev_n; i++) {
+		int32_t px = (int32_t)prev_pts[i].x;
+		int32_t py = (int32_t)prev_pts[i].y;
+		if (use_lock_excl) {
+			int32_t ldx = px - lock_x;
+			int32_t ldy = py - lock_y;
+			if (ldx * ldx + ldy * ldy <= excl_r_sq)
+				continue;
+		}
+
+		int32_t exp_x = px + prior_dx;
+		int32_t exp_y = py + prior_dy;
+		int32_t best_k = -1;
+		int32_t best_d_sq = match_r_sq + 1;
+
+		if (grid.enabled) {
+			uint32_t x0, x1, y0, y1;
+			if (!kp_grid_query_bounds(&grid, exp_x, exp_y, match_r, &x0, &x1, &y0, &y1))
+				continue;
+			for (uint32_t ny = y0; ny <= y1; ny++) {
+				uint32_t row_base = ny * grid.grid_w;
+				for (uint32_t nx = x0; nx <= x1; nx++) {
+					uint32_t cell = row_base + nx;
+					uint32_t start = grid.cell_offsets[cell];
+					uint32_t end = grid.cell_offsets[cell + 1];
+					for (uint32_t s = start; s < end; s++) {
+						uint32_t k = grid.sorted_indices[s];
+						int32_t ex = (int32_t)curr_pts[k].x - exp_x;
+						int32_t ey = (int32_t)curr_pts[k].y - exp_y;
+						int32_t d_sq = ex * ex + ey * ey;
+						if (d_sq < best_d_sq) {
+							int32_t dx = (int32_t)curr_pts[k].x - px;
+							int32_t dy = (int32_t)curr_pts[k].y - py;
+							if (dx * dx + dy * dy <= max_dist_sq) {
+								best_d_sq = d_sq;
+								best_k = (int32_t)k;
+							}
+						}
+					}
+				}
+			}
+		} else {
+			for (size_t k = 0; k < curr_n; k++) {
+				int32_t ex = (int32_t)curr_pts[k].x - exp_x;
+				int32_t ey = (int32_t)curr_pts[k].y - exp_y;
+				int32_t d_sq = ex * ex + ey * ey;
+				if (d_sq < best_d_sq) {
+					int32_t dx = (int32_t)curr_pts[k].x - px;
+					int32_t dy = (int32_t)curr_pts[k].y - py;
+					if (dx * dx + dy * dy <= max_dist_sq) {
+						best_d_sq = d_sq;
+						best_k = (int32_t)k;
+					}
+				}
+			}
+		}
+
+		if (best_k != -1 && best_d_sq < curr_best_dist[best_k]) {
+			curr_best_dist[best_k] = best_d_sq;
+			curr_best_prev[best_k] = (int32_t)i;
+		}
+	}
+
+	// --- STAGE 3: Subpixel robust background velocity + 75th-percentile spread across keypoints ---
+	vx_buf = (curr_n <= KP_STACK_PTS_CAP) ? vx_stack : (float *)malloc(curr_n * sizeof(float));
+	vy_buf = (curr_n <= KP_STACK_PTS_CAP) ? vy_stack : (float *)malloc(curr_n * sizeof(float));
+	tmp_buf = (curr_n <= KP_STACK_PTS_CAP) ? tmp_stack : (float *)malloc(curr_n * sizeof(float));
+	if (!vx_buf || !vy_buf || !tmp_buf)
+		goto cleanup;
+
+	size_t count = 0;
+	for (size_t k = 0; k < curr_n; k++) {
+		int32_t prev_i = curr_best_prev[k];
+		if (prev_i >= 0) {
+			vx_buf[count] = (float)((int32_t)curr_pts[k].x - (int32_t)prev_pts[prev_i].x);
+			vy_buf[count] = (float)((int32_t)curr_pts[k].y - (int32_t)prev_pts[prev_i].y);
+			count++;
+		}
+	}
+
+	if (count < 2)
+		goto cleanup;
+
+	memcpy(tmp_buf, vx_buf, count * sizeof(float));
+	float med_vx = compute_median(tmp_buf, count);
+	memcpy(tmp_buf, vy_buf, count * sizeof(float));
+	float med_vy = compute_median(tmp_buf, count);
+
+	// Subpixel refinement: average inliers within +-2 px of the component-wise median
+	double sum_vx = 0.0, sum_vy = 0.0;
+	size_t inlier_count = 0;
+	for (size_t m = 0; m < count; m++) {
+		if (fabsf(vx_buf[m] - med_vx) <= 2.0f && fabsf(vy_buf[m] - med_vy) <= 2.0f) {
+			sum_vx += (double)vx_buf[m];
+			sum_vy += (double)vy_buf[m];
+			inlier_count++;
+		}
+	}
+
+	if (inlier_count > 0) {
+		*out_vx = (float)(sum_vx / (double)inlier_count);
+		*out_vy = (float)(sum_vy / (double)inlier_count);
+	} else {
+		*out_vx = med_vx;
+		*out_vy = med_vy;
+	}
+
+	for (size_t m = 0; m < count; m++) {
+		tmp_buf[m] = hypotf(vx_buf[m] - *out_vx, vy_buf[m] - *out_vy);
+	}
+	sort_floats(tmp_buf, count);
+	*out_bg_spread = tmp_buf[(3 * (count - 1)) / 4];
+	success = true;
+
+cleanup:
+	if (cell_offsets && cell_offsets != offsets_stack) free(cell_offsets);
+	if (cell_cursor && cell_cursor != cursor_stack) free(cell_cursor);
+	if (sorted_indices && sorted_indices != sorted_stack) free(sorted_indices);
+	if (curr_best_dist && curr_best_dist != curr_best_dist_stack) free(curr_best_dist);
+	if (curr_best_prev && curr_best_prev != curr_best_prev_stack) free(curr_best_prev);
+	if (vx_buf && vx_buf != vx_stack) free(vx_buf);
+	if (vy_buf && vy_buf != vy_stack) free(vy_buf);
+	if (tmp_buf && tmp_buf != tmp_stack) free(tmp_buf);
+	return success;
+}
+
+
+static void save_prev_keypoints(
+	tracker_context_t *tracker,
+	const vector_t *keypoints
+) {
+	if (!tracker)
+		return;
+	if (!keypoints || keypoints->size == 0) {
+		if (tracker->prev_keypoints)
+			tracker->prev_keypoints->size = 0;
+		return;
+	}
+	if (!tracker->prev_keypoints) {
+		tracker->prev_keypoints = vector_create(keypoints->size, sizeof(pixel_coord_t));
+		if (!tracker->prev_keypoints)
+			return;
+	} else if (tracker->prev_keypoints->capacity < keypoints->size) {
+		if (vector_reserve(tracker->prev_keypoints, keypoints->size) != OK) {
+			tracker->prev_keypoints->size = 0;
+			return;
+		}
+	}
+	memcpy(tracker->prev_keypoints->data, keypoints->data, keypoints->size * sizeof(pixel_coord_t));
+	tracker->prev_keypoints->size = keypoints->size;
+}
+
+
 static void update_track_confidences(
 	tracker_context_t *tracker,
 	const vision_conf_t *vconf,
@@ -742,7 +1239,8 @@ static float compute_motion_standout(
 	const tracker_context_t *tracker,
 	const int target_idx,
 	const float global_vx,
-	const float global_vy
+	const float global_vy,
+	const float *override_bg_spread
 ) {
 	const size_t n = tracker->active_tracks->size;
 	const track_t *tracks = (const track_t *)tracker->active_tracks->data;
@@ -751,6 +1249,10 @@ static float compute_motion_standout(
 	float rel_vx = target->kf.kf_x.v - global_vx;
 	float rel_vy = target->kf.kf_y.v - global_vy;
 	float target_speed = hypotf(rel_vx, rel_vy);
+
+	if (override_bg_spread) {
+		return 10.0f * (target_speed / (1.0f + *override_bg_spread));
+	}
 
 	float bg_stack[TRACK_STACK_CAP];
 	float *bg_buf = bg_stack;
@@ -774,15 +1276,7 @@ static float compute_motion_standout(
 
 	float bg_spread = 0.0f;
 	if (bg_count > 0) {
-		for (size_t i = 1; i < bg_count; i++) {
-			float key = bg_buf[i];
-			size_t j = i;
-			while (j > 0 && bg_buf[j - 1] > key) {
-				bg_buf[j] = bg_buf[j - 1];
-				j--;
-			}
-			bg_buf[j] = key;
-		}
+		sort_floats(bg_buf, bg_count);
 		size_t q3_idx = (3 * (bg_count - 1)) / 4;
 		bg_spread = bg_buf[q3_idx];
 	}
@@ -801,13 +1295,14 @@ static void apply_target_prediction(
 	const int target_idx,
 	const float global_vx,
 	const float global_vy,
+	const float *override_bg_spread,
 	const vision_conf_t *vconf,
 	pixel_coord_t *aim
 ) {
 	track_t *tracks = (track_t *)tracker->active_tracks->data;
 	track_t *trk = &tracks[target_idx];
 
-	float standout = compute_motion_standout(tracker, target_idx, global_vx, global_vy);
+	float standout = compute_motion_standout(tracker, target_idx, global_vx, global_vy, override_bg_spread);
 	uint8_t react_thresh = vconf->track_conf.reactivity_threshold;
 	bool show_pred = (react_thresh == 0) || (standout >= (float)react_thresh);
 
@@ -831,6 +1326,7 @@ static void apply_target_prediction(
 
 static void detect_anomalous_track(
 	tracker_context_t *tracker,
+	const vector_t *keypoints,
 	const vision_conf_t *vconf,
 	const confidence_params_t *cp,
 	pixel_coord_t *aim
@@ -841,7 +1337,14 @@ static void detect_anomalous_track(
 	tracker->drone_detected = false;
 
 	float global_vx = 0.0f, global_vy = 0.0f;
-	estimate_background_velocity(tracker, &global_vx, &global_vy);
+	float kp_bg_spread = 0.0f;
+	const float *bg_spread_override = NULL;
+	if (vconf->track_conf.relative_to_keypoints) {
+		estimate_keypoint_background_motion(tracker, keypoints, vconf, &global_vx, &global_vy, &kp_bg_spread);
+		bg_spread_override = &kp_bg_spread;
+	} else {
+		estimate_background_velocity(tracker, &global_vx, &global_vy);
+	}
 	update_track_confidences(tracker, vconf, cp, global_vx, global_vy);
 
 	const size_t n = tracker->active_tracks->size;
@@ -879,7 +1382,7 @@ static void detect_anomalous_track(
 
 		int target_idx = (best_strict_idx != -1) ? best_strict_idx : best_fallback_idx;
 		if (target_idx != -1) {
-			apply_target_prediction(tracker, target_idx, global_vx, global_vy, vconf, aim);
+			apply_target_prediction(tracker, target_idx, global_vx, global_vy, bg_spread_override, vconf, aim);
 		}
 		return;
 	}
@@ -1057,7 +1560,7 @@ static void detect_anomalous_track(
 		tracker->locked_track_id = trk->id;
 		tracker->has_locked_target = true;
 		tracker->ghost_missed_frames = 0;
-		apply_target_prediction(tracker, target_idx, global_vx, global_vy, vconf, aim);
+		apply_target_prediction(tracker, target_idx, global_vx, global_vy, bg_spread_override, vconf, aim);
 	} else if (locked_idx != -1) {
 		// Locked track dropped below keep threshold and no challenger replaced it
 		tracker->has_locked_target = false;
@@ -1069,6 +1572,7 @@ static void detect_anomalous_track(
 pixel_coord_t update_tracker(
 	tracker_context_t *tracker,
 	const vector_t *new_centers,
+	const vector_t *keypoints,
 	const vision_conf_t *vconf,
 	const uint8_t dbg_lvl
 ) {
@@ -1121,7 +1625,9 @@ pixel_coord_t update_tracker(
 	if (new_centers && new_centers->size > 0)
 		match_new_centers(tracker, new_centers, initial_tracks_count, vconf, &cp, prediction_steps, track_updated);
 	handle_missing_tracks(tracker, initial_tracks_count, track_updated, vconf, &cp, prediction_steps);
-	detect_anomalous_track(tracker, vconf, &cp, &aim);
+	detect_anomalous_track(tracker, keypoints, vconf, &cp, &aim);
+	if (vconf->track_conf.relative_to_keypoints)
+		save_prev_keypoints(tracker, keypoints);
 
 	if (dbg_lvl)
 		printf(" got tracks ntid %u, conf %.2f, standout %.1f, aim: x %d y %d, pred(1..%d): x %d y %d",

@@ -39,7 +39,7 @@ static errno_t process_one_image(
 	// core processing
 	vector_t *kpts = fast9(img, vconf->fast9_threshold, conf->dbg_lvl);
 	clusters_context_t cctx = dbscan(kpts, vconf, conf->dbg_lvl);
-	calculated_aim = update_tracker(tracker_ctx, cctx.centers, vconf, conf->dbg_lvl);
+	calculated_aim = update_tracker(tracker_ctx, cctx.centers, kpts, vconf, conf->dbg_lvl);
 
 	if (iio_conf->dim_coef == 0 && img->channel == GRAY) {
 		size_t rgb_bytes = (size_t)img->width * (size_t)img->height * RGB;
@@ -107,6 +107,7 @@ static errno_t process_img_dir(
 	}
 	tracker_context_t tracker_ctx = {
 		.active_tracks = vector_create(10, sizeof(track_t)),
+		.prev_keypoints = NULL,
 		.next_track_id = 0
 	};
 
@@ -193,6 +194,8 @@ static errno_t process_img_dir(
 
 	images_to_video(iio_conf->output_dir, iio_conf->output_video_path);
 
+	if (tracker_ctx.prev_keypoints)
+		vector_destroy(tracker_ctx.prev_keypoints);
 	vector_destroy(tracker_ctx.active_tracks);
 	vector_destroy(filenames);
 	return OK;
