@@ -10,4 +10,5 @@ compile_commands.json
 output/
 output.png
 tmp/
-docs
+docs/
+skills/
