@@ -67,7 +67,7 @@ errno_t calculate_img_diagonal(
 			}
 			return OK;
 		}
-	} else if (iio_conf->io_mode == input_img_dir) {
+	} else if (iio_conf->io_mode == input_img_dir || iio_conf->io_mode == input_video_file) {
 		if (iio_conf->input_img_dir[0]) {
 			vector_t *files = get_filepathes_from_dir(iio_conf->input_img_dir);
 			if (files && files->size > 0) {
@@ -325,39 +325,65 @@ errno_t images_to_video(
 }
 
 
-pixel_coord_t get_label_drone_coord(
-	const img_io_conf_t *iio_conf
+errno_t video_to_images(
+	const char *input_video_path,
+	const char *output_img_dir
+) {
+	assert(input_video_path && output_img_dir);
+
+	char cmd[STR_MAX_LEN * 3 + 64];
+	int written = snprintf(cmd, sizeof(cmd),
+		"ffmpeg -i \"%s\" -start_number 1 -q:v 2 \"%s/%%d.jpg\" -y -hide_banner -loglevel error",
+		input_video_path, output_img_dir);
+
+	if (written < 0 || (size_t)written >= sizeof(cmd)) {
+		ddloge(TAG, "command buffer overflowed");
+		return ENOMEM;
+	}
+
+	int ret = system(cmd);
+	if (ret != 0) {
+		ddloge(TAG, "failed to execute ffmpeg command (exit code %d) \n mb it is not installed", ret);
+		return EIO;
+	}
+	ddlogi(TAG, "extracted frames from \"%s\" to \"%s\"", input_video_path, output_img_dir);
+
+	return OK;
+}
+
+
+bool get_label_drone_coord(
+	const img_io_conf_t *iio_conf,
+	pixel_coord_t *out_coord
 ) {
 	pixel_coord_t coord = {.x = 0, .y = 0};
+	if (out_coord)
+		*out_coord = coord;
 
-	if (!iio_conf || !iio_conf->input_filepath[0]) {
-		return coord;
-	}
+	if (!iio_conf || !iio_conf->input_filepath[0] || !iio_conf->input_img_dir[0])
+		return false;
 
 	const char *last_slash = strrchr(iio_conf->input_filepath, '/');
 	const char *pure_filename = (last_slash != NULL) ? (last_slash + 1) : iio_conf->input_filepath;
 
 	int frame_num = 0;
-	if (sscanf(pure_filename, "%d", &frame_num) != 1) {
-		return coord;
-	}
+	if (sscanf(pure_filename, "%d", &frame_num) != 1)
+		return false;
 
 	char json_filepath[STR_MAX_LEN + 32];
 	snprintf(json_filepath, sizeof(json_filepath), "%s/labels/%d.json", iio_conf->input_img_dir, frame_num);
 
 	FILE *file = fopen(json_filepath, "r");
-	if (!file) {
-		return coord; 
-	}
+	if (!file)
+		return false;
 
 	char buffer[4096];
 	size_t bytes_read = fread(buffer, 1, sizeof(buffer) - 1, file);
 	buffer[bytes_read] = '\0';
 	fclose(file);
 
-	if (!strstr(buffer, "\"title\": \"Drone\"") && !strstr(buffer, "\"title\":\"Drone\"")) {
-		return coord;
-	}
+	if (!strstr(buffer, "\"title\": \"Drone\"") && !strstr(buffer, "\"title\":\"Drone\""))
+		return true;
 
 	char *x_ptr = strstr(buffer, "\"x\"");
 	char *y_ptr = strstr(buffer, "\"y\"");
@@ -383,7 +409,9 @@ pixel_coord_t get_label_drone_coord(
 		};
 	}
 
-	return coord;
+	if (out_coord)
+		*out_coord = coord;
+	return true;
 }
 
 

@@ -52,7 +52,7 @@ bear -- make clean compile # generates compile_commands.json for clangd
 -h --help
 -c --config          path to toml vision config file (default: vconf.toml)
 -j --threads         worker thread count
--i --input           path to image file or directory
+-i --input           path to image file, directory, or video file (frames extracted to ./tmp/video_images)
 -o --output_dir      path to folder for frames output (default: output)
 -d --dim_coef        0 - 16, 0 is black img output (points only), default 2
    --output_video    path to video saving location (default: output/dildo.mp4)
@@ -87,6 +87,11 @@ relative_to_keypoints = false      # true: compute cluster motion relative to al
 ```sh
 # single image (defaults to dbg_lvl=2)
 ./bin/program assets/mavic_in_bush.jpg -d 5
+
+# mp4 video -> extracts frames to ./tmp/video_images -> annotated video
+./bin/program -c vconf.toml -i input.mp4 -o output --output_video output/vidos.mp4
+# (or pass video directly as positional argument)
+./bin/program -c vconf.toml input.mp4
 
 # directory of numbered frames -> annotated video
 ./bin/program -c vconf.toml \

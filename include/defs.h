@@ -50,6 +50,7 @@ enum IO_MODES {
 	not_selected,
 	single_img_file,
 	input_img_dir,
+	input_video_file,
 };
 
 typedef struct {

@@ -6,6 +6,8 @@
 
 #define OUTPUT_IMG_DIR_DEFAULT "output"
 #define INTERMEDIATE_IMAGES_SUBDIR "intermediate_images"
+#define TMP_DIR_DEFAULT "./tmp"
+#define VIDEO_IMAGES_DIR_DEFAULT "./tmp/video_images"
 #define DIM_COEF_DEFAULT 2
 #define MAX_DIM_COEF 16
 #define OUTPUT_VIDEO_PATH_DEFAULT "output/dildo.mp4"
@@ -66,15 +68,24 @@ errno_t image_gray_to_rgb(
 );
 
 /**
- * @brief call ffmpeg
+ * @brief call ffmpeg to glue images into a video
  */
 errno_t images_to_video(
 	const char *output_img_dir,
 	const char *output_video_path
 );
 
-pixel_coord_t get_label_drone_coord(
-	const img_io_conf_t *iio_conf
+/**
+ * @brief call ffmpeg to extract jpg frames from a video into output_img_dir
+ */
+errno_t video_to_images(
+	const char *input_video_path,
+	const char *output_img_dir
+);
+
+bool get_label_drone_coord(
+	const img_io_conf_t *iio_conf,
+	pixel_coord_t *out_coord
 );
 
 

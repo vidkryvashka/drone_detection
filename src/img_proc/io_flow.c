@@ -18,7 +18,8 @@ static errno_t process_one_image(
 	const main_conf_t *conf,
 	tracker_context_t *tracker_ctx,
 	double *precision,
-	pixel_coord_t *out_label_drone
+	pixel_coord_t *out_label_drone,
+	bool *out_has_label_json
 ) {
 	assert(conf);
 	img_io_conf_t *iio_conf = (img_io_conf_t*)conf->img_io_conf;
@@ -29,12 +30,16 @@ static errno_t process_one_image(
 		return EINVAL;
 	}
 	vconf->frame_size = (pixel_coord_t){.x = img->width, .y = img->height};
-	pixel_coord_t label_drone = get_label_drone_coord(iio_conf);
+	pixel_coord_t label_drone = {.x = 0, .y = 0};
+	bool has_label_json = false;
+	if (precision || out_label_drone || out_has_label_json)
+		has_label_json = get_label_drone_coord(iio_conf, &label_drone);
 	pixel_coord_t calculated_aim = (pixel_coord_t){.x = 0, .y = 0};
 
-	if (out_label_drone) {
+	if (out_label_drone)
 		*out_label_drone = label_drone;
-	}
+	if (out_has_label_json)
+		*out_has_label_json = has_label_json;
 
 	// core processing
 	vector_t *kpts = fast9(img, vconf->fast9_threshold, conf->dbg_lvl);
@@ -60,7 +65,7 @@ static errno_t process_one_image(
 	if (image_save_jpg(iio_conf->input_filepath, iio_conf->output_dir, img, conf->dbg_lvl) != OK)
 		ddloge(TAG, "failed to save image");
 
-	if (precision) {
+	if (precision && has_label_json) {
 		if (iio_conf->img_diagonal > 0) {
 			double dx = (double)label_drone.x - (double)calculated_aim.x;
 			double dy = (double)label_drone.y - (double)calculated_aim.y;
@@ -130,17 +135,20 @@ static errno_t process_img_dir(
 		print_progress_bar(__func__, i + 1, filenames->size);
 		double precision = 0.0;	// img diagonal percent 2d distance between labled drone and calculated aim
 		pixel_coord_t label_drone = {0, 0};
+		bool has_label_json = false;
 		str_t *filename = (str_t*)vector_get(filenames, i);
 		if (!filename)
 			break;
 		snprintf(iio_conf->input_filepath, STR_MAX_LEN, "%s/%s", iio_conf->input_img_dir , filename->name);
-		process_one_image(conf, &tracker_ctx, &precision, &label_drone);
+		process_one_image(conf, &tracker_ctx, &precision, &label_drone, &has_label_json);
 
-		sum_precision += precision;
-		count_precision_frames++;
+		if (has_label_json) {
+			sum_precision += precision;
+			count_precision_frames++;
+		}
 
 		// Evaluate predictions made by past frames for the current frame i
-		if (label_drone.x > 0 || label_drone.y > 0) {
+		if (has_label_json && (label_drone.x > 0 || label_drone.y > 0)) {
 			for (uint8_t s = 1; s <= max_eval_steps; s++) {
 				if (i >= s) {
 					size_t past_idx = (i - s) % PRED_HISTORY_LEN;
@@ -174,7 +182,9 @@ static errno_t process_img_dir(
 	double cpu_time_used_ms = ((double)(clock() - start)) / CLOCKS_PER_SEC * 1000;
 	double avg_distance = (count_precision_frames > 0) ? (sum_precision / (double)count_precision_frames) : 0.0;
 
-	if (count_pred_samples[0] > 0) {
+	if (count_precision_frames == 0)
+		printf(" %.0f ms\n", cpu_time_used_ms);
+	else if (count_pred_samples[0] > 0) {
 		double avg_pred_1 = sum_pred_error[0] / (double)count_pred_samples[0];
 		double miss_rate_1 = ((double)count_pred_misses[0] * 100.0) / (double)count_pred_samples[0];
 		printf(" %.0f ms, avg precision %.2f%%, avg pred precision %.2f%% (miss >%.1f%%: %.2f%%)\n",
@@ -188,9 +198,8 @@ static errno_t process_img_dir(
 					s, step_err, step_miss_pct, count_pred_misses[s - 1], count_pred_samples[s - 1]);
 			}
 		}
-	} else {
+	} else
 		printf(" %.0f ms, avg precision %.2f%%\n", cpu_time_used_ms, avg_distance);
-	}
 
 	images_to_video(iio_conf->output_dir, iio_conf->output_video_path);
 
@@ -216,9 +225,10 @@ errno_t apply_io_mode(
 		ddloge(TAG, "io_mode not selected");
 		return EINVAL;
 	case single_img_file:
-		err = process_one_image(conf, NULL, NULL, NULL);
+		err = process_one_image(conf, NULL, NULL, NULL, NULL);
 		break;
 	case input_img_dir:
+	case input_video_file:
 		err = process_img_dir(conf, vconf);
 		break;
 	default:

@@ -1,4 +1,5 @@
 #include <assert.h>
+#include <ctype.h>
 #include <errno.h>
 #include <getopt.h>
 #include <limits.h>
@@ -41,16 +42,17 @@ version %s\n\
 -h --help\n\
 -c --config        path to toml vision config file (default: %s)\n\
 -j --threads       worker thread count\n\
--i --input         path to image file or directory\n\
+-i --input         path to image file, directory, or video file (frames extracted to %s)\n\
 -o --output_dir    path to folder for frames output\n\
 -d --dim_coef      0 - %d, 0 is black img output, points only, default %d\n\
    --output_video  path to video saving location, default %s\n\
    --dbg_lvl       0 | 1 | 2\n\n\
 examples:\n\
    $ ./bin -c vconf.toml -i expl.jpg\n\
+   $ ./bin -c vconf.toml -i input.mp4\n\
    $ ./bin -c vconf.toml assets/mavic_in_bush.jpg\n\
    $ ./bin expl.png\n",
-		VERSION, VCONF_PATH_DEFAULT, MAX_DIM_COEF, DIM_COEF_DEFAULT, OUTPUT_VIDEO_PATH_DEFAULT
+		VERSION, VCONF_PATH_DEFAULT, VIDEO_IMAGES_DIR_DEFAULT, MAX_DIM_COEF, DIM_COEF_DEFAULT, OUTPUT_VIDEO_PATH_DEFAULT
 	);
 }
 
@@ -84,6 +86,29 @@ static enum IO_MODES file_or_dir_exists(const char *path) {
 	return not_selected;
 }
 
+static bool has_ext_ci(const char *path, const char *ext) {
+	size_t path_len = strlen(path);
+	size_t ext_len = strlen(ext);
+	if (path_len < ext_len)
+		return false;
+	const char *p = path + path_len - ext_len;
+	for (size_t i = 0; i < ext_len; i++) {
+		if (tolower((unsigned char)p[i]) != tolower((unsigned char)ext[i]))
+			return false;
+	}
+	return true;
+}
+
+static bool is_video_file(const char *path) {
+	if (!path)
+		return false;
+	return has_ext_ci(path, ".mp4") ||
+	       has_ext_ci(path, ".mov") ||
+	       has_ext_ci(path, ".mkv") ||
+	       has_ext_ci(path, ".avi") ||
+	       has_ext_ci(path, ".webm");
+}
+
 static errno_t organize_input(const char *input_path, img_io_conf_t *iio_conf) {
 	if (iio_conf->io_mode != not_selected) {
 		ddloge(TAG, "input specified multiple times (\"%s\")", input_path);
@@ -92,6 +117,16 @@ static errno_t organize_input(const char *input_path, img_io_conf_t *iio_conf) {
 
 	switch (file_or_dir_exists(input_path)) {
 	case single_img_file: {
+		if (is_video_file(input_path)) {
+			errno_t err = copy_path(iio_conf->input_filepath, sizeof(iio_conf->input_filepath), input_path, "input video");
+			if (err != OK)
+				return err;
+			err = copy_path(iio_conf->input_img_dir, sizeof(iio_conf->input_img_dir), VIDEO_IMAGES_DIR_DEFAULT, "video images dir");
+			if (err != OK)
+				return err;
+			iio_conf->io_mode = input_video_file;
+			return OK;
+		}
 		errno_t err = copy_path(iio_conf->input_filepath, sizeof(iio_conf->input_filepath), input_path, "input file");
 		if (err != OK)
 			return err;
@@ -152,7 +187,7 @@ static errno_t clear_dir(const char *path) {
     	return EINVAL;
 
     struct dirent *e;
-    char buf[STR_MAX_LEN];
+    char buf[STR_MAX_LEN * 2 + 2];
 
     while ((e = readdir(d))) {
         if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, ".."))
@@ -185,6 +220,22 @@ static errno_t organize_img_output(const char *output_dir) {
 		return UNLUCKY;
 
 	return clear_dir(intermediate);
+}
+
+static errno_t prepare_video_images(const char *input_video_path, const char *video_images_dir) {
+	errno_t err = ensure_dir(TMP_DIR_DEFAULT);
+	if (err != OK)
+		return err;
+
+	err = ensure_dir(video_images_dir);
+	if (err != OK)
+		return err;
+
+	err = clear_dir(video_images_dir);
+	if (err != OK)
+		return err;
+
+	return video_to_images(input_video_path, video_images_dir);
 }
 
 static errno_t init_default_conf(main_conf_t *conf) {
@@ -580,6 +631,13 @@ errno_t parse_conf(int argc, char **argv, main_conf_t *conf) {
 	if (iio_conf->io_mode == single_img_file)
 		conf->dbg_lvl = 2;
 
+	if (iio_conf->io_mode == input_video_file) {
+		if (prepare_video_images(iio_conf->input_filepath, iio_conf->input_img_dir) != OK) {
+			ddloge(TAG, "failed to prepare frames from video \"%s\"", iio_conf->input_filepath);
+			return EINVAL;
+		}
+	}
+
 	if (calculate_img_diagonal(iio_conf, &vconf->frame_size) != OK) {
 		ddloge(TAG, "failed to read image dimensions from input");
 		return EINVAL;
@@ -594,7 +652,8 @@ errno_t parse_conf(int argc, char **argv, main_conf_t *conf) {
 		ddloge(TAG, "failed to prepare output directory \"%s\"", iio_conf->output_dir);
 		return EINVAL;
 	}
-	if (iio_conf->io_mode == input_img_dir && ensure_parent_dir(iio_conf->output_video_path) != OK) {
+	if ((iio_conf->io_mode == input_img_dir || iio_conf->io_mode == input_video_file) &&
+	    ensure_parent_dir(iio_conf->output_video_path) != OK) {
 		ddloge(TAG, "failed to prepare parent directory for \"%s\"", iio_conf->output_video_path);
 		return EINVAL;
 	}
